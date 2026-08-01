@@ -1,0 +1,26 @@
+# Higgsfield polish step -- local configuration.
+#
+# IMPORTANT: this file is ADVISORY ONLY. The authoritative check is the
+# Higgsfield MCP `balance` tool, which must be called before any other
+# Higgsfield tool on every run. This file exists so that an expiring trial can
+# still be flagged locally if `balance` does not report an end date.
+
+# Whether the polish step is offered at all. Set to false to disable entirely.
+enabled: true
+
+# Your current plan, as you understand it: trial | paid | unknown
+plan: trial
+
+# First day of the free trial, YYYY-MM-DD. Leave blank if you are unsure --
+# the tool will say it cannot check expiry locally rather than guess.
+trial_start:
+
+# Length of the free trial in days.
+trial_days: 14
+
+# Warn this many days before the trial ends.
+warn_within_days: 3
+
+# Hard stop: refuse to emit a manifest when the local record says the trial has
+# ended. Prevents a forgotten trial from quietly becoming a paid run.
+block_when_trial_expired: true

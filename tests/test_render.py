@@ -1,0 +1,188 @@
+"""Tests for the render stage: geometry, captions, and compliance rules.
+
+All of these run without ffmpeg — geometry and caption building are pure, and
+compliance takes an injected MediaInfo so its rules can be exercised against
+fabricated clip properties.
+"""
+import sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from clipper.models import (
+    AspectRatio, Brief, Candidate, DurationRange, RequiredElements, Segment,
+    TranscriptSegment,
+)
+from clipper.media import MediaInfo
+from clipper.render import target_dimensions, build_video_filter
+from clipper.captions import (
+    CaptionStyle, Cue, build_ass, cues_from_transcript, wrap_caption,
+    _ass_escape, _ass_time,
+)
+from clipper.compliance import check_compliance, Status
+
+fails = []
+def expect(cond, msg):
+    if not cond:
+        fails.append(msg)
+    print(f"{'ok  ' if cond else 'FAIL'} {msg}")
+
+
+print("=== target dimensions ===")
+for ar, want in [((9, 16), (1080, 1920)), ((1, 1), (1080, 1080)),
+                 ((16, 9), (1920, 1080)), ((4, 5), (1080, 1350))]:
+    got = target_dimensions(AspectRatio(*ar))
+    print(f"  {ar[0]}:{ar[1]} -> {got}")
+    expect(got == want, f"{ar[0]}:{ar[1]} -> {want}")
+expect(all(d % 2 == 0 for ar in [(9,16),(1,1),(16,9),(4,5),(3,4)]
+           for d in target_dimensions(AspectRatio(*ar))),
+       "all dimensions are even (required by yuv420p)")
+
+print("\n=== video filter ===")
+crop = build_video_filter(1080, 1920, mode="crop")
+pad = build_video_filter(1080, 1920, mode="pad")
+subs = build_video_filter(1080, 1920, mode="crop", subtitle_file="captions.ass")
+print(f"  crop: {crop}")
+print(f"  subs: {subs}")
+expect("force_original_aspect_ratio=increase" in crop and "crop=1080:1920" in crop,
+       "crop mode scales-to-fill then crops")
+expect("gblur" in pad and "overlay" in pad, "pad mode blurs a background and overlays")
+expect(subs.endswith(",subtitles=captions.ass"), "subtitles appended as a bare filename")
+expect("setsar=1" in crop, "sample aspect ratio normalised")
+
+print("\n=== ass timecodes ===")
+for secs, want in [(0.0, "0:00:00.00"), (1.5, "0:00:01.50"), (61.25, "0:01:01.25"),
+                   (3661.0, "1:01:01.00"), (-5.0, "0:00:00.00")]:
+    got = _ass_time(secs)
+    expect(got == want, f"_ass_time({secs}) == {want} (got {got})")
+expect(_ass_time(1.999) == "0:00:02.00", "centisecond rounding carries into seconds")
+
+print("\n=== caption wrapping ===")
+w = wrap_caption("This is a fairly long caption line that must wrap", 20, 2)
+print(f"  {w!r}")
+expect(r"\N" in w, "long text wraps onto a second line")
+expect(len(w.split(r"\N")) <= 2, "never exceeds max_lines")
+expect(wrap_caption("", 20, 2) == "", "empty text yields empty caption")
+expect(r"\N" not in wrap_caption("short line", 40, 2), "short text stays on one line")
+
+print("\n=== cue timing ===")
+transcript = [
+    TranscriptSegment(0.0, 5.0, "before the clip"),
+    TranscriptSegment(12.0, 15.0, "inside one"),
+    TranscriptSegment(16.0, 19.0, "inside two"),
+    TranscriptSegment(28.0, 34.0, "straddles the end"),
+    TranscriptSegment(40.0, 45.0, "after the clip"),
+]
+style = CaptionStyle()
+cues = cues_from_transcript(transcript, clip_start=10.0, clip_end=30.0, style=style)
+for c in cues:
+    print(f"  {c.start:.2f}-{c.end:.2f}: {c.text!r}")
+expect(len(cues) == 3, f"only in-window segments become cues (got {len(cues)})")
+expect(all(c.start >= 0 for c in cues), "cues are clip-relative, never negative")
+expect(abs(cues[0].start - 2.0) < 1e-6, "cue shifted by -clip_start")
+expect(abs(cues[-1].end - 20.0) < 1e-6, "straddling segment trimmed to the clip end")
+expect(all(a.end <= b.start for a, b in zip(cues, cues[1:])), "cues never overlap")
+
+overlapping = [TranscriptSegment(0.0, 6.0, "one"), TranscriptSegment(4.0, 8.0, "two")]
+oc = cues_from_transcript(overlapping, 0.0, 10.0, style)
+expect(oc[0].end <= oc[1].start, "overlapping transcript segments are separated")
+
+print("\n=== ass document ===")
+doc = build_ass(cues, style, required_text="ACME ENERGY", play_x=1080, play_y=1920)
+print("  " + "\n  ".join(doc.splitlines()[:6]))
+expect("[Script Info]" in doc and "[V4+ Styles]" in doc and "[Events]" in doc,
+       "ASS has all three required sections")
+expect("PlayResX: 1080" in doc and "PlayResY: 1920" in doc, "canvas matches output size")
+expect(doc.count("Dialogue:") == len(cues) + 1, "one dialogue per cue plus required text")
+expect("Style: Required," in doc, "required text gets its own style")
+expect("ACME ENERGY" in doc, "required text present")
+
+braces = build_ass([], style, required_text="weird {braces} and \\slash")
+expect(r"\{" in braces and r"\}" in braces, "ASS control characters escaped")
+
+# A caption long enough to wrap must keep its \N as a real line break. Escaping
+# it along with the rest renders a literal backslash on screen.
+long_cue = [Cue(0.0, 3.0, wrap_caption("Recut and recaptioned by chat right here", 20, 2))]
+wrapped_doc = build_ass(long_cue, style)
+dialogue = [l for l in wrapped_doc.splitlines() if l.startswith("Dialogue:")][0]
+print(f"  {dialogue}")
+expect(r"\\N" not in dialogue, "wrapped line break is not double-escaped into a literal backslash")
+expect(r"\N" in dialogue, "wrapped line break survives as an ASS hard break")
+expect(_ass_escape(r"a\Nb") == r"a\Nb", "an existing hard break passes through untouched")
+expect(_ass_escape("back\\slash") == r"back\\slash", "a real backslash is still escaped")
+
+print("\n=== compliance rules ===")
+tmp = Path(tempfile.mkdtemp(prefix="comp_"))
+clip = tmp / "candidate_01.mp4"
+clip.write_bytes(b"\x00" * 512)
+
+def make_brief(audio_file=None, osd=None, tags=None, other=None,
+               dmin=15.0, dmax=45.0, aspect=(9, 16)):
+    return Brief(
+        campaign_name="c", campaign_dir=tmp,
+        required=RequiredElements(
+            aspect_ratio=AspectRatio(*aspect),
+            duration=DurationRange(dmin, dmax),
+            audio_file=audio_file,
+            use_source_audio=audio_file is None,
+            on_screen_text=osd,
+            hashtags=tags or [],
+            other=other or [],
+        ),
+    )
+
+def info_for(w=1080, h=1920, dur=20.0, audio=True):
+    return MediaInfo(path=clip, duration=dur, width=w, height=h, fps=30.0,
+                     has_video=True, has_audio=audio,
+                     video_codec="h264", audio_codec="aac" if audio else None)
+
+r = check_compliance(make_brief(), clip, info=info_for())
+print(f"  clean: {r.summary()}")
+expect(r.compliant, "compliant clip has no failures")
+expect(any(x.element == "Duration" and x.status is Status.PASS for x in r.results),
+       "duration verified as PASS")
+
+r = check_compliance(make_brief(), clip, info=info_for(dur=60.0))
+expect(not r.compliant, "over-length clip fails")
+expect(any("OUTSIDE" in x.detail for x in r.failures), "failure explains the window")
+
+r = check_compliance(make_brief(), clip, info=info_for(w=1920, h=1080))
+expect(not r.compliant, "wrong aspect ratio fails")
+
+r = check_compliance(make_brief(), clip, info=info_for(audio=False))
+expect(not r.compliant, "missing audio fails")
+
+# required audio: renderer used the right file vs the wrong one
+audio = tmp / "track.mp3"; audio.write_bytes(b"\x00" * 16)
+r = check_compliance(make_brief(audio_file=audio), clip, info=info_for(),
+                     audio_source="track.mp3")
+got = [x for x in r.results if x.element == "Required audio track"][0]
+print(f"  required audio (match): {got.status.value}")
+expect(got.status is Status.MANUAL, "matching required track is MANUAL, not auto-PASS")
+expect(r.compliant, "matching required track is not a violation")
+
+r = check_compliance(make_brief(audio_file=audio), clip, info=info_for(),
+                     audio_source="source")
+expect(not r.compliant, "wrong audio track is a verified FAIL")
+
+# hashtags and on-screen text can never be auto-verified
+r = check_compliance(make_brief(osd="ACME", tags=["#ad"], other=["show the can"]),
+                     clip, info=info_for(), required_text_burned=True)
+manual_elements = {x.element for x in r.manual}
+print(f"  manual: {sorted(manual_elements)}")
+expect("Required hashtags/mentions" in manual_elements, "hashtags are MANUAL")
+expect("Required on-screen text" in manual_elements, "on-screen text is MANUAL")
+expect("Other REQUIRED item" in manual_elements, "verbatim other items are MANUAL")
+expect(all(x.status is not Status.PASS for x in r.manual), "no MANUAL item is a PASS")
+expect(r.compliant, "MANUAL items are not violations, but stay unticked")
+
+r = check_compliance(make_brief(), tmp / "missing.mp4", info=None)
+expect(not r.compliant, "missing file fails without needing ffmpeg")
+
+print("\n" + "=" * 60)
+if fails:
+    print(f"{len(fails)} FAILURE(S):")
+    for f_ in fails:
+        print("  " + f_)
+    sys.exit(1)
+print("All render/caption/compliance tests passed.")

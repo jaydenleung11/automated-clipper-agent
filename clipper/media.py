@@ -1,0 +1,231 @@
+"""Thin, honest wrappers around ffmpeg / ffprobe.
+
+We shell out directly rather than using a wrapper library so that when a cut
+fails we can show the exact command and ffmpeg's own stderr. Silent failures
+in a rendering pipeline are expensive to debug.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+from .errors import MediaError
+
+
+def _tool_path(env_var: str, name: str) -> Optional[str]:
+    override = os.environ.get(env_var)
+    if override:
+        return override if Path(override).exists() or shutil.which(override) else None
+    return shutil.which(name)
+
+
+def ffmpeg_path() -> Optional[str]:
+    return _tool_path("FFMPEG_BIN", "ffmpeg")
+
+
+def ffprobe_path() -> Optional[str]:
+    return _tool_path("FFPROBE_BIN", "ffprobe")
+
+
+def require_ffmpeg() -> tuple[str, str]:
+    """Return (ffmpeg, ffprobe) paths or raise with install instructions."""
+    ff, fp = ffmpeg_path(), ffprobe_path()
+    missing = [n for n, p in (("ffmpeg", ff), ("ffprobe", fp)) if not p]
+    if missing:
+        raise MediaError(
+            f"{' and '.join(missing)} not found on PATH.\n"
+            "  This project cannot cut video without it. Install one of:\n"
+            "    Windows: winget install Gyan.FFmpeg   (then restart the shell)\n"
+            "    macOS:   brew install ffmpeg\n"
+            "    Debian:  sudo apt install ffmpeg\n"
+            "  Or set FFMPEG_BIN / FFPROBE_BIN to the executables."
+        )
+    return ff, fp  # type: ignore[return-value]
+
+
+def run(
+    cmd: Sequence[str], *, timeout: int = 3600, cwd: Optional[Path] = None
+) -> subprocess.CompletedProcess:
+    """Run a command, raising MediaError with full stderr on failure.
+
+    `cwd` matters for the subtitles filter: libass filter arguments need
+    Windows drive colons and backslashes escaped, which is fiddly and
+    error-prone. Running from the subtitle file's own directory lets us pass a
+    bare filename and sidestep escaping entirely.
+    """
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=str(cwd) if cwd else None,
+        )
+    except FileNotFoundError as exc:
+        raise MediaError(f"Executable not found: {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError(f"Timed out after {timeout}s: {' '.join(cmd)}") from exc
+
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or "").strip().splitlines()[-20:])
+        raise MediaError(
+            f"Command failed (exit {proc.returncode}):\n"
+            f"  {' '.join(cmd)}\n"
+            f"--- ffmpeg stderr (last 20 lines) ---\n{tail}"
+        )
+    return proc
+
+
+@dataclass
+class MediaInfo:
+    path: Path
+    duration: float
+    width: int
+    height: int
+    fps: float
+    has_video: bool
+    has_audio: bool
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    audio_sample_rate: Optional[int] = None
+    bitrate: Optional[int] = None
+
+    @property
+    def aspect(self) -> float:
+        return self.width / self.height if self.height else 0.0
+
+    def summary(self) -> str:
+        if not self.has_video:
+            return f"{self.path.name}: audio-only, {self.duration:.1f}s"
+        return (
+            f"{self.path.name}: {self.width}x{self.height} @ {self.fps:.2f}fps, "
+            f"{self.duration:.1f}s, audio={'yes' if self.has_audio else 'NO'}"
+        )
+
+
+def _parse_fraction(value: str) -> float:
+    try:
+        if "/" in value:
+            num, den = value.split("/", 1)
+            d = float(den)
+            return float(num) / d if d else 0.0
+        return float(value)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def probe(path: Path) -> MediaInfo:
+    """Read stream metadata, or raise MediaError explaining what is wrong."""
+    _, fp = require_ffmpeg()
+    path = Path(path)
+    if not path.is_file():
+        raise MediaError(f"Source file does not exist: {path}")
+
+    cmd = [fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)]
+    try:
+        proc = run(cmd, timeout=120)
+    except MediaError as exc:
+        raise MediaError(
+            f"ffprobe could not read '{path.name}'. The file is likely corrupt "
+            f"or not a media file.\n{exc}"
+        ) from exc
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise MediaError(f"ffprobe returned unparseable output for '{path.name}'") from exc
+
+    streams = data.get("streams", [])
+    fmt = data.get("format", {})
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration = 0.0
+    for source in (fmt.get("duration"), (video or {}).get("duration"), (audio or {}).get("duration")):
+        try:
+            duration = float(source)
+            if duration > 0:
+                break
+        except (TypeError, ValueError):
+            continue
+
+    if duration <= 0:
+        raise MediaError(
+            f"'{path.name}' reports zero/unknown duration. The file may be "
+            f"truncated or still downloading."
+        )
+
+    fps = 0.0
+    if video:
+        fps = _parse_fraction(video.get("avg_frame_rate") or "0") or _parse_fraction(
+            video.get("r_frame_rate") or "0"
+        )
+
+    try:
+        bitrate = int(fmt.get("bit_rate")) if fmt.get("bit_rate") else None
+    except (TypeError, ValueError):
+        bitrate = None
+
+    try:
+        sample_rate = int(audio["sample_rate"]) if audio and audio.get("sample_rate") else None
+    except (TypeError, ValueError):
+        sample_rate = None
+
+    return MediaInfo(
+        path=path,
+        duration=duration,
+        width=int(video.get("width", 0)) if video else 0,
+        height=int(video.get("height", 0)) if video else 0,
+        fps=fps,
+        has_video=video is not None,
+        has_audio=audio is not None,
+        video_codec=(video or {}).get("codec_name"),
+        audio_codec=(audio or {}).get("codec_name"),
+        audio_sample_rate=sample_rate,
+        bitrate=bitrate,
+    )
+
+
+def extract_audio_pcm(path: Path, dest: Path, sample_rate: int = 16000) -> Path:
+    """Decode to mono 16-bit PCM WAV for analysis (and whisper input)."""
+    ff, _ = require_ffmpeg()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        ff, "-hide_banner", "-nostdin", "-y",
+        "-i", str(path),
+        "-vn", "-ac", "1", "-ar", str(sample_rate),
+        "-acodec", "pcm_s16le",
+        str(dest),
+    ])
+    return dest
+
+
+def cut_preview(source: Path, start: float, duration: float, dest: Path) -> Path:
+    """Fast, re-encoded preview cut. Not the final render.
+
+    Seeks before -i for speed but re-encodes so the cut is frame-accurate at
+    the requested start; stream-copy would snap to the nearest keyframe and
+    silently shift timings, which matters when the brief fixes duration.
+    """
+    ff, _ = require_ffmpeg()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        ff, "-hide_banner", "-nostdin", "-y",
+        "-ss", f"{max(0.0, start):.3f}",
+        "-i", str(source),
+        "-t", f"{duration:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart",
+        str(dest),
+    ])
+    return dest

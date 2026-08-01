@@ -1,0 +1,71 @@
+# Global Campaign Requirements
+#
+# These apply to EVERY campaign, on top of whatever the individual brief.md
+# says. Edit this file to change them project-wide.
+#
+# `auto_verifiable` is the important field:
+#   true  -> the tool can check this from the clip file itself
+#   false -> depends on your account/platform behaviour AFTER posting, so the
+#            tool can only remind you. These are never auto-approved.
+
+requirements:
+  - id: brief_compliance
+    title: Follow the Campaign Brief
+    detail: >-
+      Exact content, audio, text, tags and format as required. Anything marked
+      REQUIRED is non-negotiable.
+    required: true
+    auto_verifiable: true
+
+  - id: engagement_rate
+    title: Hit 0.20% engagement rate
+    detail: 1,000 views = 2 likes minimum.
+    required: true
+    auto_verifiable: false
+    manual_note: >-
+      Depends on post performance after publishing. Nothing in the clip file
+      can guarantee this.
+
+  - id: likes_visible
+    title: Likes must be visible
+    detail: Hidden likes = automatic rejection.
+    required: true
+    auto_verifiable: false
+    manual_note: >-
+      This is an account/post setting on TikTok/IG. Check it before and after
+      you post.
+
+  - id: stay_live_30_days
+    title: Post must stay live 30 days
+    detail: Deleting early = rejection + possible ban.
+    required: true
+    auto_verifiable: false
+    manual_note: Only commit to posting if you can leave it up for 30 days.
+
+  - id: audience_geography
+    title: Audience primarily Tier 1-2 countries
+    detail: >-
+      If 30%+ of page audience is Tier 3, removal from Clipping Culture.
+    required: true
+    auto_verifiable: false
+    manual_note: >-
+      Check your page analytics for audience country split. Reference tier list
+      is linked in the campaign rules; the tool does not fetch it.
+    reference_url: https://marketingexpertshub.com/marketing/tier-3-countries-list/
+
+  - id: quality
+    title: Clean visuals and audio
+    detail: No rushed, blurry or lazy uploads.
+    required: true
+    auto_verifiable: true
+    manual_note: >-
+      The tool flags blur and clipped audio, but final sign-off is yours.
+
+  - id: safety
+    title: Safety
+    detail: No NSFW, no hate/harassment, no misleading claims.
+    required: true
+    auto_verifiable: false
+    manual_note: >-
+      The tool cannot reliably judge this. You must watch every clip before
+      submitting.

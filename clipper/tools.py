@@ -1,0 +1,1119 @@
+"""Callable tool functions for the chat refinement layer.
+
+These are the functions the chat model is allowed to invoke. Each one wraps the
+existing ffmpeg pipeline rather than reimplementing it, so a clip refined over
+twenty chat turns goes through exactly the same renderer as a clip from a batch
+run.
+
+Three rules hold for every mutating tool in this module:
+
+1. **Re-render from source, never from the last render.** State accumulates in
+   `clip_state.json`; the clip is rebuilt from the original footage each time.
+   Twenty turns of "a bit shorter" cost no generation loss.
+
+2. **The guardrail runs in Python, after the fact.** Every mutation ends in
+   `check_compliance()` against the *original* brief -- not the possibly
+   overridden one used for rendering, and never a model's self-report. A tool
+   that puts the clip out of spec still succeeds, and returns the violation.
+
+3. **Flag, never silently comply or silently block.** A request that breaks a
+   REQUIRED element is carried out, then reported in the tool result *and*
+   written into the clip's README. Whether to ship it is the user's call.
+
+Nothing here posts, submits, or uploads anything.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from dataclasses import dataclass, field, replace as dc_replace
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+from .brief import parse_brief
+from .captions import PRESETS, CaptionStyle, style_for_profile
+from .clip_readme import write_clip_readme
+from .clip_state import AUDIO_BRIEF, AUDIO_SOURCE, ClipEdit, ClipStateStore
+from .compliance import ComplianceReport, check_compliance
+from .errors import BriefError, ClipperError, MediaError
+from .media import MediaInfo, probe, require_ffmpeg
+from .models import Brief, Candidate, SignalSet, TranscriptSegment
+from .quality import QualityReport, inspect_clip
+from .render import RenderResult, render_clip
+from .report import read_candidates_json
+from .requirements_config import load_global_requirements
+from .signals_cache import load_signals
+from .style import build_style_profile
+
+# How many superseded renders to keep per clip. Enough to undo a bad idea,
+# few enough that a long conversation does not fill the disk with 20 videos.
+_MAX_VERSIONS = 3
+_MIN_CLIP_S = 1.0
+# Boundary snapping tolerance, matched to the candidate generator's own.
+_SNAP_TOLERANCE_S = 1.0
+
+_PACING_FACTORS = {
+    "much_faster": 0.65,
+    "faster": 0.82,
+    "tighter": 0.82,
+    "slower": 1.22,
+    "looser": 1.22,
+    "much_slower": 1.45,
+}
+
+
+class ToolError(ClipperError):
+    """A tool was called with arguments it cannot act on."""
+
+
+# --------------------------------------------------------------------------
+# Result type
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class ToolResult:
+    """What a tool hands back to the chat layer (and, as JSON, to the model)."""
+
+    ok: bool
+    tool: str
+    message: str
+    clip_id: str = ""
+    data: dict = field(default_factory=dict)
+    # Populated by every mutating tool. None for read-only tools that did not run it.
+    compliance: Optional[dict] = None
+    # REQUIRED elements this version verifiably violates. Empty is the good case.
+    violations: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def breaks_brief(self) -> bool:
+        return bool(self.violations)
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "tool": self.tool,
+            "message": self.message,
+            "clip_id": self.clip_id,
+            "data": self.data,
+            "compliance": self.compliance,
+            "violations": self.violations,
+            "breaks_brief": self.breaks_brief,
+            "warnings": self.warnings,
+        }
+
+
+def _tool(fn: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
+    """Turn exceptions into failed ToolResults.
+
+    The chat model has to *see* a failure to recover from it; an exception
+    propagating out of the tool loop just kills the turn.
+    """
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs) -> ToolResult:
+        # Only trust an explicitly named clip_id; inferring it from positional
+        # args would mislabel failures on tools that take other first arguments.
+        clip_id = str(kwargs.get("clip_id", ""))
+        try:
+            return fn(*args, **kwargs)
+        except ClipperError as exc:
+            return ToolResult(ok=False, tool=fn.__name__, message=str(exc), clip_id=clip_id)
+        except Exception as exc:  # noqa: BLE001 - surfaced, not swallowed
+            return ToolResult(
+                ok=False,
+                tool=fn.__name__,
+                message=f"Unexpected {type(exc).__name__}: {exc}",
+                clip_id=clip_id,
+            )
+
+    return wrapper
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+def _normalize_clip_id(clip_id: Any) -> str:
+    """Accept 'candidate_01', 'candidate_1', 'clip 2', '3' -- all mean a rank."""
+    text = str(clip_id).strip().lower()
+    match = re.search(r"(\d+)\s*$", text)
+    if not match:
+        raise ToolError(
+            f"Could not read a clip number from {clip_id!r}. "
+            f"Use an id like 'candidate_01'."
+        )
+    return f"candidate_{int(match.group(1)):02d}"
+
+
+def _transcript_in_window(
+    signals: Optional[SignalSet], start: float, end: float
+) -> str:
+    if signals is None:
+        return ""
+    parts = [
+        s.text.strip()
+        for s in signals.transcript
+        if s.end > start and s.start < end and s.text.strip()
+    ]
+    return " ".join(parts)
+
+
+def _synthetic_transcript(text: str, start: float, end: float) -> list[TranscriptSegment]:
+    """Spread override caption text across the clip.
+
+    We have no word timings for text the user typed, so time is allocated by
+    sentence length. One caption pinned on screen for the whole clip would be
+    unreadable; this at least paces with the sentences.
+    """
+    chunks = [c.strip() for c in re.split(r"(?<=[.!?])\s+|\n+", text) if c.strip()]
+    if not chunks:
+        return []
+    span = max(0.2, end - start)
+    total = sum(len(c) for c in chunks) or 1
+    out: list[TranscriptSegment] = []
+    cursor = start
+    for chunk in chunks:
+        share = span * (len(chunk) / total)
+        out.append(TranscriptSegment(cursor, min(end, cursor + share), chunk))
+        cursor += share
+    return out
+
+
+def _boundaries(signals: Optional[SignalSet]) -> list[float]:
+    """Structural points worth snapping a cut to."""
+    if signals is None:
+        return []
+    points: set[float] = set(signals.scene_cuts)
+    for seg in signals.transcript:
+        points.add(seg.start)
+        points.add(seg.end)
+    return sorted(points)
+
+
+def _snap(value: float, points: Sequence[float], tolerance: float = _SNAP_TOLERANCE_S) -> float:
+    """Nudge a cut onto a nearby shot change or speech boundary."""
+    if not points:
+        return value
+    nearest = min(points, key=lambda p: abs(p - value))
+    return nearest if abs(nearest - value) <= tolerance else value
+
+
+# --------------------------------------------------------------------------
+# Session
+# --------------------------------------------------------------------------
+
+
+class CampaignSession:
+    """One campaign, loaded once and reused across the chat turns for it.
+
+    Loading is deliberately eager and strict: a session whose brief has errors
+    refuses to exist, because every tool below depends on knowing what the
+    REQUIRED elements are. Guessing them is the one thing this project must
+    never do.
+    """
+
+    def __init__(self, campaign_dir: Path):
+        self.campaign_dir = Path(campaign_dir).resolve()
+        if not self.campaign_dir.is_dir():
+            raise ToolError(f"Not a campaign folder: {self.campaign_dir}")
+
+        try:
+            brief, issues = parse_brief(self.campaign_dir)
+        except BriefError as exc:
+            raise ToolError(f"Could not read brief.md: {exc}") from exc
+        assert brief is not None
+
+        if issues.has_errors:
+            detail = "\n".join(i.format() for i in issues.errors)
+            raise ToolError(
+                f"brief.md has {len(issues.errors)} blocking error(s); refusing to "
+                f"guess a REQUIRED value:\n{detail}"
+            )
+
+        self.brief: Brief = brief
+        self.issues = issues
+        self.profile = build_style_profile(brief)
+        self.output_dir = brief.output_dir
+        self.clips_dir = self.output_dir / "clips"
+
+        self.notes: list[str] = []
+
+        candidates_path = self.output_dir / "candidates.json"
+        if not candidates_path.is_file():
+            raise ToolError(
+                f"No candidates.json in {self.output_dir}\n"
+                f"  -> Run `python clipper.py run {self.campaign_dir}` first."
+            )
+        self.candidates: dict[str, Candidate] = {
+            c.slug(): c for c in read_candidates_json(candidates_path)
+        }
+        if not self.candidates:
+            raise ToolError("candidates.json contains no candidates; nothing to refine.")
+
+        self.signals, signals_note = load_signals(self.output_dir)
+        if signals_note:
+            self.notes.append(signals_note)
+
+        self.global_reqs, req_warnings = load_global_requirements()
+        self.notes.extend(req_warnings)
+
+        self.state = ClipStateStore.load(self.output_dir)
+        if self.state.load_note:
+            self.notes.append(self.state.load_note)
+
+    # -- lookups ---------------------------------------------------------
+
+    def candidate(self, clip_id: str) -> Candidate:
+        cand = self.candidates.get(clip_id)
+        if cand is None:
+            known = ", ".join(sorted(self.candidates)) or "(none)"
+            raise ToolError(f"No clip {clip_id!r} in this campaign. Known clips: {known}")
+        return cand
+
+    def edit_for(self, clip_id: str) -> ClipEdit:
+        """Current edit state, seeded from the batch run's pick on first touch."""
+        existing = self.state.copy_of(clip_id)
+        if existing is not None:
+            return existing
+        return ClipEdit.from_candidate(self.candidate(clip_id))
+
+    def clip_path(self, clip_id: str) -> Path:
+        return self.clips_dir / f"{clip_id}.mp4"
+
+    def source_duration(self, source: Path) -> float:
+        signals = self.signals.get(str(source))
+        if signals is not None and signals.duration > 0:
+            return signals.duration
+        return probe(source).duration
+
+    # -- render inputs ---------------------------------------------------
+
+    def _caption_style(self, edit: ClipEdit, warnings: list[str]) -> CaptionStyle:
+        preset = PRESETS.get(edit.caption_preset)
+        if preset is None:
+            if edit.caption_preset not in ("", "default"):
+                warnings.append(
+                    f"unknown caption preset {edit.caption_preset!r}; using the "
+                    f"style profile's default. Available: {', '.join(sorted(PRESETS))}"
+                )
+            preset = style_for_profile(self.profile.matched)
+
+        style = dc_replace(preset)
+        for key, value in edit.caption_overrides.items():
+            if not hasattr(style, key):
+                warnings.append(f"ignoring unknown caption setting {key!r}")
+                continue
+            setattr(style, key, value)
+        return style
+
+    def _render_signals(
+        self, edit: ClipEdit, warnings: list[str]
+    ) -> Optional[SignalSet]:
+        """The SignalSet the renderer should use, with caption overrides applied."""
+        base = self.signals.get(str(edit.source))
+
+        if edit.caption_text:
+            return SignalSet(
+                source=edit.source,
+                duration=self.source_duration(edit.source),
+                transcript=_synthetic_transcript(edit.caption_text, edit.start, edit.end),
+            )
+
+        if base is None:
+            return None
+
+        if abs(edit.caption_offset_s) > 1e-6:
+            shifted = [
+                TranscriptSegment(s.start + edit.caption_offset_s,
+                                  s.end + edit.caption_offset_s, s.text)
+                for s in base.transcript
+            ]
+            return dc_replace(base, transcript=shifted)
+        return base
+
+    def _render_brief(self, edit: ClipEdit) -> Brief:
+        """The brief handed to the renderer, with any audio override applied.
+
+        Only the renderer sees this. Compliance always checks the real brief,
+        which is how an overridden audio track becomes a visible violation
+        rather than a silent one.
+        """
+        if edit.audio_track == AUDIO_BRIEF:
+            return self.brief
+
+        req = self.brief.required
+        if edit.audio_track == AUDIO_SOURCE:
+            return dc_replace(
+                self.brief,
+                required=dc_replace(req, audio_file=None, use_source_audio=True),
+            )
+
+        track = (self.campaign_dir / edit.audio_track).resolve()
+        if not track.is_file():
+            raise ToolError(
+                f"No audio file {edit.audio_track!r} in {self.campaign_dir}.\n"
+                f"  -> Put the file in the campaign folder yourself. This tool "
+                f"never downloads audio."
+            )
+        return dc_replace(
+            self.brief,
+            required=dc_replace(req, audio_file=track, use_source_audio=False),
+        )
+
+    def _candidate_from_edit(self, edit: ClipEdit) -> Candidate:
+        """A Candidate carrying the *edited* window, for the renderer and README."""
+        base = self.candidates.get(edit.clip_id)
+        signals = self.signals.get(str(edit.source))
+        return Candidate(
+            rank=base.rank if base else int(edit.clip_id.rsplit("_", 1)[-1]),
+            source=edit.source,
+            segment=edit.segment,
+            score=base.score if base else 0.0,
+            signal_scores=dict(base.signal_scores) if base else {},
+            reasons=list(base.reasons) if base else [],
+            # Recomputed for the new window -- the original text describes the
+            # original in/out points and would be wrong after a recut.
+            transcript_text=_transcript_in_window(signals, edit.start, edit.end),
+        )
+
+    # -- version archive -------------------------------------------------
+
+    def _archive_existing(self, dest: Path, revision: int) -> Optional[Path]:
+        """Move the current render aside so an edit is always undoable."""
+        if not dest.is_file():
+            return None
+        versions = self.clips_dir / ".versions"
+        versions.mkdir(parents=True, exist_ok=True)
+        archived = versions / f"{dest.stem}_rev{revision:02d}{dest.suffix}"
+        shutil.move(str(dest), str(archived))
+
+        keep = sorted(
+            versions.glob(f"{dest.stem}_rev*{dest.suffix}"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[_MAX_VERSIONS:]
+        for old in keep:
+            old.unlink(missing_ok=True)
+        return archived
+
+    # -- the mutating path -----------------------------------------------
+
+    def apply(self, edit: ClipEdit, tool: str, summary: str,
+              extra_warnings: Optional[list[str]] = None) -> ToolResult:
+        """Render an edit, run the guardrail, persist, and document it.
+
+        This is the only way a clip file changes. Every mutating tool funnels
+        through here precisely so the compliance check cannot be skipped.
+        """
+        require_ffmpeg()
+        warnings: list[str] = list(extra_warnings or [])
+
+        if edit.duration < _MIN_CLIP_S:
+            raise ToolError(
+                f"A {edit.duration:.2f}s clip is not renderable "
+                f"(minimum {_MIN_CLIP_S:g}s). Pick a wider window."
+            )
+
+        style = self._caption_style(edit, warnings)
+        signals = self._render_signals(edit, warnings)
+        render_brief = self._render_brief(edit)
+        candidate = self._candidate_from_edit(edit)
+
+        if signals is None and self.signals_missing_matters(edit):
+            warnings.append(
+                "no cached transcript for this source, so speech captions cannot "
+                "be rebuilt for the new window. Re-run `python clipper.py run` to "
+                "regenerate signals.json."
+            )
+
+        dest = self.clip_path(edit.clip_id)
+        work_dir = self.clips_dir / ".work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        work = work_dir / f"{edit.clip_id}.mp4"
+
+        try:
+            render = render_clip(
+                candidate,
+                render_brief,
+                self.profile,
+                signals,
+                work,
+                reframe_mode=edit.reframe_mode,
+                burn_captions=edit.burn_captions,
+                caption_style=style,
+            )
+        except MediaError:
+            work.unlink(missing_ok=True)
+            raise
+
+        archived = self._archive_existing(dest, edit.revision)
+        work.replace(dest)
+
+        # The render wrote to a scratch path so a failure could not clobber a
+        # good clip. Rewrite both the output and the recorded command to the
+        # final location, or the command printed in the README would not be
+        # re-runnable.
+        command = list(render.command)
+        if command and command[-1] == str(work.resolve()):
+            command[-1] = str(dest.resolve())
+        render = dc_replace(render, output=dest, command=command)
+        warnings.extend(render.warnings)
+
+        # Remember what the renderer did, so a later read-only compliance check
+        # can still distinguish "not burned" from "unknown".
+        edit.last_required_text_burned = render.required_text_burned
+        edit.last_audio_source = render.audio_source
+
+        report, quality = self.verify(edit.clip_id, render=render)
+        violations = [r.element for r in report.failures]
+
+        edit.record(tool, summary, violations)
+        self.state.put(edit)
+        self.state.save()
+
+        self._write_readme(edit, candidate, render, report, quality)
+
+        message = summary
+        if violations:
+            message += (
+                f"  WARNING: this version now VIOLATES a REQUIRED brief element "
+                f"({', '.join(violations)}). Submitting it risks rejection."
+            )
+
+        return ToolResult(
+            ok=True,
+            tool=tool,
+            message=message,
+            clip_id=edit.clip_id,
+            data={
+                "revision": edit.revision,
+                "settings": edit.describe(),
+                "start": round(edit.start, 3),
+                "end": round(edit.end, 3),
+                "duration": round(render.info.duration, 3),
+                "dimensions": f"{render.info.width}x{render.info.height}",
+                "audio_source": render.audio_source,
+                "captions_burned": render.captions_burned,
+                "caption_count": render.caption_count,
+                "required_text_burned": render.required_text_burned,
+                "clip_file": str(dest),
+                "previous_version": str(archived) if archived else None,
+                "readme": str(self._readme_path(edit.clip_id)),
+                "quality": quality.to_dict() if quality else None,
+            },
+            compliance=report.to_dict(),
+            violations=violations,
+            warnings=warnings,
+        )
+
+    def signals_missing_matters(self, edit: ClipEdit) -> bool:
+        """True when the absent transcript would actually have changed the render."""
+        if edit.burn_captions is False or edit.caption_text:
+            return False
+        return bool(self.profile.wants_burned_subtitles)
+
+    def verify(
+        self, clip_id: str, *, render: Optional[RenderResult] = None
+    ) -> tuple[ComplianceReport, Optional[QualityReport]]:
+        """The guardrail. Deterministic, re-probes the file, checks the real brief.
+
+        Without a fresh RenderResult it falls back to what the last render
+        recorded in `clip_state.json`. That covers only the two things no probe
+        can answer -- which file the audio came from, and whether burned pixels
+        are the brief's mandated text. Everything else is measured from the
+        file, every time.
+        """
+        clip = self.clip_path(clip_id)
+        info: Optional[MediaInfo] = render.info if render else None
+        remembered = self.state.get(clip_id)
+
+        if render is not None:
+            audio_source = render.audio_source
+            text_burned = render.required_text_burned
+        elif remembered is not None:
+            audio_source = remembered.last_audio_source
+            text_burned = remembered.last_required_text_burned
+        else:
+            audio_source = None
+            text_burned = None
+
+        report = check_compliance(
+            self.brief,
+            clip,
+            info=info,
+            audio_source=audio_source,
+            required_text_burned=text_burned,
+        )
+
+        quality: Optional[QualityReport] = None
+        if clip.is_file():
+            try:
+                quality = inspect_clip(clip, info)
+            except Exception:  # noqa: BLE001 - quality is advisory, never blocking
+                quality = None
+        return report, quality
+
+    def _readme_path(self, clip_id: str) -> Path:
+        return self.clips_dir / f"{clip_id}_README.md"
+
+    def _write_readme(
+        self,
+        edit: ClipEdit,
+        candidate: Candidate,
+        render: Optional[RenderResult],
+        report: ComplianceReport,
+        quality: Optional[QualityReport],
+    ) -> None:
+        write_clip_readme(
+            self._readme_path(edit.clip_id),
+            self.brief,
+            candidate,
+            render,
+            report,
+            quality,
+            self.global_reqs,
+            edit_history=edit.history,
+        )
+
+    # ==================================================================
+    # The tools
+    # ==================================================================
+
+    @_tool
+    def recut(
+        self,
+        clip_id: str,
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+        snap: bool = True,
+    ) -> ToolResult:
+        """Change a clip's in/out points and re-render from the source.
+
+        `start`/`end` are absolute seconds in the source file; omit either to
+        keep it. A window outside the brief's duration range is still cut --
+        and comes back with the violation attached.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        old = (edit.start, edit.end)
+        new_start = edit.start if start is None else float(start)
+        new_end = edit.end if end is None else float(end)
+
+        if snap:
+            points = _boundaries(self.signals.get(str(edit.source)))
+            snapped_start, snapped_end = _snap(new_start, points), _snap(new_end, points)
+            if (snapped_start, snapped_end) != (new_start, new_end):
+                warnings.append(
+                    f"snapped to nearby shot/speech boundaries: "
+                    f"{new_start:.2f}->{snapped_start:.2f}, {new_end:.2f}->{snapped_end:.2f}"
+                )
+            new_start, new_end = snapped_start, snapped_end
+
+        if new_end <= new_start:
+            raise ToolError(
+                f"end ({new_end:.2f}s) must be after start ({new_start:.2f}s)."
+            )
+        if new_start < 0:
+            warnings.append(f"start {new_start:.2f}s clamped to 0")
+            new_start = 0.0
+
+        source_len = self.source_duration(edit.source)
+        if new_end > source_len:
+            warnings.append(
+                f"end {new_end:.2f}s is past the end of "
+                f"{Path(edit.source).name} ({source_len:.2f}s); clamped"
+            )
+            new_end = source_len
+        if new_end - new_start < _MIN_CLIP_S:
+            raise ToolError(
+                f"That leaves only {new_end - new_start:.2f}s of footage "
+                f"(minimum {_MIN_CLIP_S:g}s)."
+            )
+
+        window = self.brief.required.duration
+        if not window.contains(new_end - new_start):
+            warnings.append(
+                f"{new_end - new_start:.2f}s is outside the brief's REQUIRED "
+                f"{window} window -- cutting it anyway, and flagging it below"
+            )
+
+        edit.start, edit.end = new_start, new_end
+        summary = (
+            f"Recut {clip_id} from {old[0]:.2f}-{old[1]:.2f}s to "
+            f"{new_start:.2f}-{new_end:.2f}s ({new_end - new_start:.2f}s)."
+        )
+        return self.apply(edit, "recut", summary, warnings)
+
+    @_tool
+    def list_alternate_moments(self, limit: Optional[int] = None) -> ToolResult:
+        """Every candidate moment the analysis found, with its current state.
+
+        Read-only. This is what the model consults when asked for "a different
+        moment" -- the alternatives were already scored during the batch run.
+        """
+        rows = []
+        for slug, cand in sorted(self.candidates.items()):
+            edit = self.state.get(slug)
+            clip = self.clip_path(slug)
+            rows.append(
+                {
+                    "clip_id": slug,
+                    "source": Path(cand.source).name,
+                    "original_start": round(cand.segment.start, 3),
+                    "original_end": round(cand.segment.end, 3),
+                    "original_duration": round(cand.duration, 3),
+                    "score": round(cand.score, 4),
+                    "reasons": cand.reasons,
+                    "transcript_excerpt": (cand.transcript_text or "")[:280],
+                    "rendered": clip.is_file(),
+                    "edited": edit is not None and edit.revision > 0,
+                    "current_settings": edit.describe() if edit else None,
+                }
+            )
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        if limit:
+            rows = rows[: int(limit)]
+
+        return ToolResult(
+            ok=True,
+            tool="list_alternate_moments",
+            message=f"{len(rows)} candidate moment(s) in {self.brief.campaign_name}.",
+            data={
+                "campaign": self.brief.campaign_name,
+                "required_duration": str(self.brief.required.duration),
+                "required_aspect": str(self.brief.required.aspect_ratio),
+                "moments": rows,
+            },
+            warnings=list(self.notes),
+        )
+
+    @_tool
+    def update_captions(
+        self,
+        clip_id: str,
+        text: Optional[str] = None,
+        style: Optional[Any] = None,
+        timing: Optional[float] = None,
+        enabled: Optional[bool] = None,
+    ) -> ToolResult:
+        """Change burned-in captions: wording, look, timing offset, or on/off.
+
+        `style` is a preset name (see `captions.PRESETS`) or a dict of field
+        overrides such as `{"font_size": 96, "alignment": 8}`. `timing` shifts
+        every speech cue by that many seconds. `text` replaces transcript
+        captions with your own wording, paced across the clip.
+
+        Turning captions off when the brief REQUIRES on-screen text is allowed,
+        and is reported as a violation.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+        changes: list[str] = []
+
+        if enabled is not None:
+            edit.burn_captions = bool(enabled)
+            changes.append("captions on" if enabled else "captions off")
+            if not enabled and self.brief.required.on_screen_text:
+                warnings.append(
+                    f"the brief REQUIRES on-screen text "
+                    f"{self.brief.required.on_screen_text!r}; turning captions off "
+                    f"removes it"
+                )
+
+        if text is not None:
+            edit.caption_text = text or None
+            edit.burn_captions = True if text else edit.burn_captions
+            changes.append(
+                f"caption text set to {text[:60]!r}" if text else "custom caption text cleared"
+            )
+
+        if style is not None:
+            if isinstance(style, str):
+                if style not in PRESETS:
+                    raise ToolError(
+                        f"Unknown caption preset {style!r}. "
+                        f"Available: {', '.join(sorted(PRESETS))}"
+                    )
+                edit.caption_preset = style
+                edit.caption_overrides = {}
+                changes.append(f"caption preset '{style}'")
+            elif isinstance(style, dict):
+                unknown = [k for k in style if not hasattr(CaptionStyle(), k)]
+                if unknown:
+                    raise ToolError(
+                        f"Unknown caption setting(s): {', '.join(unknown)}. "
+                        f"Valid fields: {', '.join(sorted(vars(CaptionStyle())))}"
+                    )
+                edit.caption_overrides.update(style)
+                changes.append(
+                    "caption overrides " + ", ".join(f"{k}={v}" for k, v in style.items())
+                )
+            else:
+                raise ToolError("style must be a preset name or a dict of overrides.")
+
+        if timing is not None:
+            edit.caption_offset_s = float(timing)
+            changes.append(f"caption timing offset {float(timing):+.2f}s")
+
+        if not changes:
+            raise ToolError(
+                "Nothing to change. Pass at least one of: text, style, timing, enabled."
+            )
+
+        if edit.burn_captions is None:
+            edit.burn_captions = True
+
+        summary = f"Updated captions on {clip_id}: {'; '.join(changes)}."
+        return self.apply(edit, "update_captions", summary, warnings)
+
+    @_tool
+    def update_audio(self, clip_id: str, source_track: str) -> ToolResult:
+        """Choose the clip's audio: 'brief', 'source', or a file in the folder.
+
+        'brief' restores whatever the brief mandates. Anything else that
+        contradicts a REQUIRED track is applied and reported as a violation --
+        the tool will not download or fetch audio under any circumstances.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        track = str(source_track).strip()
+        if not track:
+            raise ToolError("source_track is required: 'brief', 'source', or a filename.")
+
+        if track not in (AUDIO_BRIEF, AUDIO_SOURCE):
+            path = (self.campaign_dir / track).resolve()
+            if not path.is_file():
+                available = sorted(
+                    p.name
+                    for p in self.campaign_dir.iterdir()
+                    if p.suffix.lower() in {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+                )
+                raise ToolError(
+                    f"No audio file {track!r} in {self.campaign_dir}.\n"
+                    f"  Available audio files: {', '.join(available) or '(none)'}\n"
+                    f"  -> Put the file in the campaign folder yourself. This tool "
+                    f"never fetches audio from the internet."
+                )
+            if self.campaign_dir not in path.parents:
+                raise ToolError(
+                    f"{track!r} resolves outside the campaign folder. "
+                    f"Audio must live in {self.campaign_dir}."
+                )
+
+        required = self.brief.required.audio_file
+        if required is not None and track != AUDIO_BRIEF and track != required.name:
+            warnings.append(
+                f"the brief REQUIRES the exact track {required.name!r}; "
+                f"using {track!r} instead breaks that requirement"
+            )
+
+        edit.audio_track = track
+        summary = f"Set {clip_id} audio to {track!r}."
+        return self.apply(edit, "update_audio", summary, warnings)
+
+    @_tool
+    def adjust_pacing(self, clip_id: str, cut_frequency: Any) -> ToolResult:
+        """Tighten or loosen a clip by moving its out-point.
+
+        `cut_frequency` is 'faster'/'tighter', 'slower'/'looser',
+        'much_faster'/'much_slower', or a multiplier (0.8 = 20% shorter).
+
+        Scope, stated plainly: this changes the clip's *length*, snapping to
+        speech and shot boundaries. It does not insert internal jump cuts or
+        remove dead air mid-clip -- that needs multi-segment assembly, which is
+        not built. It will not speed up playback either, because that would
+        pitch-shift a REQUIRED audio track.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        if isinstance(cut_frequency, (int, float)):
+            factor = float(cut_frequency)
+        else:
+            key = str(cut_frequency).strip().lower().replace(" ", "_").replace("-", "_")
+            if key not in _PACING_FACTORS:
+                raise ToolError(
+                    f"Unknown pacing {cut_frequency!r}. Use one of: "
+                    f"{', '.join(sorted(_PACING_FACTORS))}, or a multiplier like 0.8."
+                )
+            factor = _PACING_FACTORS[key]
+
+        if not 0.1 <= factor <= 5.0:
+            raise ToolError(f"Pacing multiplier {factor} is out of range (0.1-5.0).")
+
+        window = self.brief.required.duration
+        old_duration = edit.duration
+        target = old_duration * factor
+        clamped = window.clamp(target)
+        if abs(clamped - target) > 0.01:
+            warnings.append(
+                f"{target:.2f}s would fall outside the brief's REQUIRED {window} "
+                f"window; clamped to {clamped:.2f}s"
+            )
+        target = clamped
+
+        # Hold the in-point: the hook is the part that earns the view.
+        new_end = edit.start + target
+        source_len = self.source_duration(edit.source)
+        if new_end > source_len:
+            warnings.append(
+                f"not enough footage after {edit.start:.2f}s to reach "
+                f"{target:.2f}s; extending backwards from the in-point instead"
+            )
+            new_end = source_len
+            edit.start = max(0.0, new_end - target)
+
+        points = _boundaries(self.signals.get(str(edit.source)))
+        snapped_end = _snap(new_end, points)
+        if window.contains(snapped_end - edit.start):
+            new_end = snapped_end
+        elif points:
+            warnings.append(
+                "the nearest speech/shot boundary would push the clip outside the "
+                "REQUIRED duration window, so the cut was left unsnapped"
+            )
+
+        if new_end - edit.start < _MIN_CLIP_S:
+            raise ToolError(
+                f"That pacing leaves only {new_end - edit.start:.2f}s "
+                f"(minimum {_MIN_CLIP_S:g}s)."
+            )
+
+        edit.end = new_end
+        summary = (
+            f"Adjusted {clip_id} pacing ({cut_frequency}): "
+            f"{old_duration:.2f}s -> {edit.duration:.2f}s."
+        )
+        return self.apply(edit, "adjust_pacing", summary, warnings)
+
+    @_tool
+    def check_requirement_compliance(self, clip_id: str) -> ToolResult:
+        """Re-check a clip against the brief's REQUIRED elements. Read-only.
+
+        Runs the same deterministic check every mutating tool runs. It re-probes
+        the file on disk; it does not take anyone's word for what the clip
+        contains.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        self.candidate(clip_id)  # raises with the known ids if it is not one
+        clip = self.clip_path(clip_id)
+
+        if not clip.is_file():
+            raise ToolError(
+                f"{clip_id} has not been rendered yet ({clip} does not exist).\n"
+                f"  -> Run `python clipper.py run {self.campaign_dir}` first."
+            )
+
+        report, quality = self.verify(clip_id)
+        violations = [r.element for r in report.failures]
+        edit = self.state.get(clip_id)
+
+        if violations:
+            message = (
+                f"{clip_id} VIOLATES {len(violations)} REQUIRED element(s): "
+                f"{', '.join(violations)}. Submitting it risks rejection."
+            )
+        else:
+            message = (
+                f"{clip_id} satisfies every REQUIRED element that can be verified "
+                f"from the file ({report.summary()})."
+            )
+
+        return ToolResult(
+            ok=True,
+            tool="check_requirement_compliance",
+            message=message,
+            clip_id=clip_id,
+            data={
+                "clip_file": str(clip),
+                "revision": edit.revision if edit else 0,
+                "settings": edit.describe() if edit else "unedited (as generated)",
+                "manual_items": [r.element for r in report.manual],
+                "quality": quality.to_dict() if quality else None,
+            },
+            compliance=report.to_dict(),
+            violations=violations,
+        )
+
+
+# --------------------------------------------------------------------------
+# Module-level convenience wrappers
+# --------------------------------------------------------------------------
+#
+# The chat server holds a CampaignSession per conversation. These exist for
+# one-off calls, tests, and the CLI.
+
+
+def open_campaign(campaign_dir: Path) -> CampaignSession:
+    """Load a campaign. Raises ToolError -- the wrappers below convert it."""
+    return CampaignSession(Path(campaign_dir))
+
+
+@_tool
+def recut(campaign_dir: Path, clip_id: str, start: Optional[float] = None,
+          end: Optional[float] = None, snap: bool = True) -> ToolResult:
+    return open_campaign(campaign_dir).recut(clip_id, start, end, snap)
+
+
+@_tool
+def list_alternate_moments(campaign_dir: Path, limit: Optional[int] = None) -> ToolResult:
+    return open_campaign(campaign_dir).list_alternate_moments(limit)
+
+
+@_tool
+def update_captions(campaign_dir: Path, clip_id: str, **kwargs) -> ToolResult:
+    return open_campaign(campaign_dir).update_captions(clip_id, **kwargs)
+
+
+@_tool
+def update_audio(campaign_dir: Path, clip_id: str, source_track: str) -> ToolResult:
+    return open_campaign(campaign_dir).update_audio(clip_id, source_track)
+
+
+@_tool
+def adjust_pacing(campaign_dir: Path, clip_id: str, cut_frequency: Any) -> ToolResult:
+    return open_campaign(campaign_dir).adjust_pacing(clip_id, cut_frequency)
+
+
+@_tool
+def check_requirement_compliance(campaign_dir: Path, clip_id: str) -> ToolResult:
+    return open_campaign(campaign_dir).check_requirement_compliance(clip_id)
+
+
+# --------------------------------------------------------------------------
+# Anthropic tool schemas
+# --------------------------------------------------------------------------
+#
+# Kept next to the implementations so the two cannot drift. The chat layer
+# passes these straight to the Messages API as `tools`.
+
+TOOL_SCHEMAS: list[dict] = [
+    {
+        "name": "recut",
+        "description": (
+            "Change which part of the source footage a clip covers. Use for "
+            "'start it on the laugh', 'cut the last few seconds', 'begin at 0:42'. "
+            "Times are absolute seconds within the source file."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string", "description": "e.g. 'candidate_01'"},
+                "start": {"type": "number", "description": "New in-point in source seconds. Omit to keep."},
+                "end": {"type": "number", "description": "New out-point in source seconds. Omit to keep."},
+                "snap": {
+                    "type": "boolean",
+                    "description": "Snap the cut to a nearby shot change or speech boundary. Default true.",
+                },
+            },
+            "required": ["clip_id"],
+        },
+    },
+    {
+        "name": "list_alternate_moments",
+        "description": (
+            "List every scored candidate moment in this campaign, with why each "
+            "was picked. Use when asked for a different moment, a better hook, or "
+            "what else is available. Read-only."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Return only the top N by score."}
+            },
+        },
+    },
+    {
+        "name": "update_captions",
+        "description": (
+            "Change burned-in captions: wording, visual style, timing offset, or "
+            "turn them off. Use for 'bigger captions', 'captions at the top', "
+            "'captions are half a second late', 'no captions'."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string"},
+                "text": {
+                    "type": "string",
+                    "description": "Replace transcript captions with this wording, paced across the clip.",
+                },
+                "style": {
+                    "description": (
+                        "Preset name (default, bold_punch, boxed, minimal, top) or an "
+                        "object of overrides such as {\"font_size\": 96}."
+                    ),
+                    "type": ["string", "object"],
+                },
+                "timing": {
+                    "type": "number",
+                    "description": "Shift every speech cue by this many seconds (+ = later).",
+                },
+                "enabled": {"type": "boolean", "description": "Turn burned captions on or off."},
+            },
+            "required": ["clip_id"],
+        },
+    },
+    {
+        "name": "update_audio",
+        "description": (
+            "Set the clip's audio track: 'brief' (whatever the brief requires), "
+            "'source' (the footage's own audio), or the filename of an audio file "
+            "already in the campaign folder. Never downloads audio."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string"},
+                "source_track": {"type": "string", "description": "'brief', 'source', or a filename."},
+            },
+            "required": ["clip_id", "source_track"],
+        },
+    },
+    {
+        "name": "adjust_pacing",
+        "description": (
+            "Make a clip shorter or longer by moving its out-point, snapped to "
+            "speech and shot boundaries. Use for 'tighten it up', 'let it breathe'. "
+            "Does NOT add internal jump cuts or change playback speed."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string"},
+                "cut_frequency": {
+                    "description": (
+                        "'faster', 'tighter', 'slower', 'looser', 'much_faster', "
+                        "'much_slower', or a multiplier like 0.8."
+                    ),
+                    "type": ["string", "number"],
+                },
+            },
+            "required": ["clip_id", "cut_frequency"],
+        },
+    },
+    {
+        "name": "check_requirement_compliance",
+        "description": (
+            "Re-check a clip against the brief's REQUIRED elements by re-probing "
+            "the file. Read-only. Runs automatically after every edit, so call it "
+            "only when the user explicitly asks whether a clip is compliant."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"clip_id": {"type": "string"}},
+            "required": ["clip_id"],
+        },
+    },
+]

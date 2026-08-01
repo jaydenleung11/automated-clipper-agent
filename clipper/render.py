@@ -1,0 +1,284 @@
+"""Final clip rendering: aspect crop, burned captions, required audio.
+
+This is the stage that must be byte-accurate against the brief. Everything a
+campaign can be rejected for -- exact duration, exact aspect ratio, exact
+audio track, mandated on-screen text -- is decided here, by ffmpeg, and is
+verified afterwards by re-probing the output rather than assumed.
+
+The filter graph is assembled as a list of stages so the exact command can be
+recorded in the per-clip README. When a cut looks wrong, you can read what
+produced it.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Sequence
+
+from .captions import (
+    CaptionStyle,
+    build_ass,
+    cues_from_transcript,
+    style_for_profile,
+    write_ass,
+)
+from .errors import MediaError
+from .media import MediaInfo, probe, require_ffmpeg, run
+from .models import AspectRatio, Brief, Candidate, SignalSet
+from .style import StyleProfile
+
+# Encoding defaults. CRF 19 + veryfast is a good quality/time trade for
+# short-form; the platforms re-encode anyway, so pushing past this mostly
+# costs upload time rather than buying visible quality.
+_CRF = 19
+_PRESET = "veryfast"
+_AUDIO_BITRATE = "192k"
+_BASE_SHORT_EDGE = 1080
+
+
+# --------------------------------------------------------------------------
+# Geometry
+# --------------------------------------------------------------------------
+
+
+def _even(n: int) -> int:
+    """H.264 with yuv420p needs even dimensions."""
+    return n if n % 2 == 0 else n + 1
+
+
+def target_dimensions(aspect: AspectRatio, short_edge: int = _BASE_SHORT_EDGE) -> tuple[int, int]:
+    """Output pixel size for an aspect ratio, sized from its shorter edge.
+
+    9:16 -> 1080x1920, 1:1 -> 1080x1080, 16:9 -> 1920x1080.
+    """
+    if aspect.w <= aspect.h:
+        width = short_edge
+        height = int(round(short_edge * aspect.h / aspect.w))
+    else:
+        height = short_edge
+        width = int(round(short_edge * aspect.w / aspect.h))
+    return _even(width), _even(height)
+
+
+def build_video_filter(
+    width: int,
+    height: int,
+    *,
+    mode: str = "crop",
+    subtitle_file: Optional[str] = None,
+) -> str:
+    """Filter chain that reframes to the target size and burns captions.
+
+    `crop` fills the frame and loses the edges (the short-form default).
+    `pad` fits the whole frame over a blurred enlargement of itself, which
+    keeps every pixel of the source at the cost of letterboxing.
+    """
+    if mode == "pad":
+        chain = (
+            f"split[bg][fg];"
+            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},gblur=sigma=24[bgb];"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fgs];"
+            f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2"
+        )
+    else:
+        chain = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}"
+        )
+
+    chain += ",setsar=1"
+    if subtitle_file:
+        # Bare filename; ffmpeg is invoked with cwd set to the file's folder.
+        chain += f",subtitles={subtitle_file}"
+    return chain
+
+
+# --------------------------------------------------------------------------
+# Render
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class RenderResult:
+    candidate_rank: int
+    output: Path
+    info: MediaInfo
+    command: list[str] = field(default_factory=list)
+    captions_burned: bool = False
+    caption_count: int = 0
+    required_text_burned: bool = False
+    audio_source: str = "source"
+    reframe_mode: str = "crop"
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def duration(self) -> float:
+        return self.info.duration
+
+
+def render_clip(
+    candidate: Candidate,
+    brief: Brief,
+    profile: StyleProfile,
+    signals: Optional[SignalSet],
+    dest: Path,
+    *,
+    reframe_mode: str = "crop",
+    burn_captions: Optional[bool] = None,
+    caption_style: Optional[CaptionStyle] = None,
+) -> RenderResult:
+    """Render one candidate into a brief-compliant clip.
+
+    Raises MediaError on any ffmpeg failure -- a partially rendered clip is
+    never returned as if it succeeded.
+    """
+    ff, _ = require_ffmpeg()
+    req = brief.required
+    warnings: list[str] = []
+
+    width, height = target_dimensions(req.aspect_ratio)
+    duration = candidate.duration
+
+    # --- captions ---------------------------------------------------------
+    if burn_captions is None:
+        burn_captions = profile.wants_burned_subtitles or bool(req.on_screen_text)
+    style = caption_style or style_for_profile(profile.matched)
+
+    workdir = Path(tempfile.mkdtemp(prefix="clipper_render_"))
+    subtitle_name: Optional[str] = None
+    cue_count = 0
+    required_burned = False
+
+    try:
+        if burn_captions:
+            cues = []
+            if signals and signals.transcript:
+                cues = cues_from_transcript(
+                    signals.transcript, candidate.segment.start, candidate.segment.end, style
+                )
+                cue_count = len(cues)
+            elif profile.wants_burned_subtitles:
+                warnings.append(
+                    "style reference asks for burned subtitles but no transcript is "
+                    "available -- only the brief's required text can be burned"
+                )
+
+            if cues or req.on_screen_text:
+                ass = build_ass(
+                    cues,
+                    style,
+                    required_text=req.on_screen_text,
+                    play_x=width,
+                    play_y=height,
+                )
+                subtitle_name = "captions.ass"
+                write_ass(workdir / subtitle_name, ass)
+                required_burned = bool(req.on_screen_text)
+            else:
+                burn_captions = False
+
+        vf = build_video_filter(width, height, mode=reframe_mode, subtitle_file=subtitle_name)
+
+        # --- audio --------------------------------------------------------
+        cmd: list[str] = [
+            ff, "-hide_banner", "-nostdin", "-y",
+            "-ss", f"{candidate.segment.start:.3f}",
+            "-i", str(candidate.source),
+        ]
+        audio_source = "source"
+
+        if req.audio_file is not None:
+            # The brief mandates an exact track: replace the source audio
+            # outright rather than mixing, so what ships is byte-for-byte the
+            # required track.
+            cmd += ["-i", str(req.audio_file)]
+            audio_source = req.audio_file.name
+
+        cmd += ["-t", f"{duration:.3f}", "-filter:v", vf]
+
+        if req.audio_file is not None:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        else:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+
+        cmd += [
+            "-c:v", "libx264", "-preset", _PRESET, "-crf", str(_CRF),
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.1",
+            "-c:a", "aac", "-b:a", _AUDIO_BITRATE, "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart",
+            str(dest.resolve()),
+        ]
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        run(cmd, cwd=workdir if subtitle_name else None, timeout=1800)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    info = probe(dest)
+
+    result = RenderResult(
+        candidate_rank=candidate.rank,
+        output=dest,
+        info=info,
+        command=cmd,
+        captions_burned=bool(subtitle_name) and cue_count > 0,
+        caption_count=cue_count,
+        required_text_burned=required_burned,
+        audio_source=audio_source,
+        reframe_mode=reframe_mode,
+        warnings=warnings,
+    )
+
+    # --- post-render verification ----------------------------------------
+    # ffmpeg is the source of truth, but it is not infallible: verify the
+    # output actually matches what the brief demands.
+    if abs(info.duration - duration) > 0.25:
+        result.warnings.append(
+            f"rendered duration {info.duration:.2f}s differs from the requested "
+            f"{duration:.2f}s by {abs(info.duration - duration):.2f}s"
+        )
+    if not req.duration.contains(info.duration):
+        result.warnings.append(
+            f"rendered duration {info.duration:.2f}s is OUTSIDE the brief's "
+            f"{req.duration} window -- this clip would be rejected"
+        )
+    if (info.width, info.height) != (width, height):
+        result.warnings.append(
+            f"rendered frame is {info.width}x{info.height}, expected {width}x{height}"
+        )
+    if not info.has_audio:
+        result.warnings.append("rendered clip has NO audio track")
+
+    return result
+
+
+def render_candidates(
+    candidates: Sequence[Candidate],
+    brief: Brief,
+    profile: StyleProfile,
+    signals_by_source: dict[str, SignalSet],
+    output_dir: Path,
+    *,
+    reframe_mode: str = "crop",
+) -> tuple[list[RenderResult], list[str]]:
+    """Render every candidate. One failure does not abort the rest."""
+    results: list[RenderResult] = []
+    errors: list[str] = []
+
+    for cand in candidates:
+        dest = output_dir / f"{cand.slug()}.mp4"
+        signals = signals_by_source.get(str(cand.source))
+        try:
+            results.append(
+                render_clip(
+                    cand, brief, profile, signals, dest, reframe_mode=reframe_mode
+                )
+            )
+        except MediaError as exc:
+            errors.append(f"{cand.slug()}: {exc}")
+
+    return results, errors

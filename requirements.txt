@@ -1,0 +1,28 @@
+# Automated Clipper Agent - Python dependencies
+#
+# System dependency (NOT installable via pip):
+#   ffmpeg + ffprobe must be on PATH, or set FFMPEG_BIN / FFPROBE_BIN env vars.
+#   Windows:  winget install Gyan.FFmpeg
+#   macOS:    brew install ffmpeg
+#   Debian:   sudo apt install ffmpeg
+
+# --- Scene / shot detection -------------------------------------------------
+scenedetect>=0.7.1          # bundles opencv-python
+
+# --- Numerics (audio energy analysis) ---------------------------------------
+numpy>=2.0
+
+# --- Local transcription (optional, recommended) ----------------------------
+# Runs fully offline after the first model download. If omitted, the pipeline
+# degrades to scene + audio-energy signals only and says so in its report.
+faster-whisper>=1.2.1
+
+# --- Config parsing ---------------------------------------------------------
+PyYAML>=6.0
+
+# NOTE ON ffmpeg-python:
+# Deliberately NOT used. It is effectively unmaintained (last release 2019) and
+# swallows ffmpeg's stderr, which makes "why did this cut fail" nearly
+# undebuggable. This project shells out to ffmpeg/ffprobe directly via
+# subprocess (clipper/media.py) so that exact command lines and full stderr are
+# captured and surfaced on failure. Nothing else changes for the caller.
