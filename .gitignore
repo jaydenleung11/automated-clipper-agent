@@ -1,6 +1,11 @@
 .env
 .env.*
 !.env.example
+
+# Per-campaign chat transcripts. No key material rides in these, but they hold
+# the user's verbatim messages — keep them out of commits.
+chat_history.json
+**/output/chat_history.json
 __pycache__/
 *.pyc
 .claude/worktrees/
