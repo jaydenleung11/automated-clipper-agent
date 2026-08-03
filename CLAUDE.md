@@ -331,10 +331,20 @@ Neither of these is waiting on engineering work — don't start them speculative
   the free plan with 10 credits, so nothing can actually be generated through it.
   Needs a plan change before the step is usable. Do not rebuild the hand-off — it
   exists; check `clipper/polish.py` before assuming otherwise.
-- **The SQLite migration.** Deliberately not started. Chat history stays in one
-  `chat_history.json` per campaign via `ChatHistoryStore`, which mirrors
-  `ClipStateStore`'s atomic write-then-replace and is meant to be swapped for
-  SQLite behind the same methods.
+- **The SQLite migration is DEFERRED by decision (2026-08-03), not merely
+  unstarted.** Chat history stays in one `chat_history.json` per campaign via
+  `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic write-then-replace.
+  The swap is genuinely drop-in — the engine mutates `.messages` in memory and
+  calls `save()` wholesale, so the backend behind `load()`/`save()`/`clear()`/
+  `to_dict()` can change with no behaviour change. **Why it was deferred:** it
+  buys nothing user-visible today. And note the shape of the real choice before
+  reviving it — *per-campaign* SQLite is a JSON file with extra steps: same
+  single writer, same whole-file rewrite, one conversation, nothing to query
+  across. SQLite only earns its keep as **one global DB** (cross-campaign
+  queries, indexed history, a single file to back up), and that trades away the
+  deliberate property that a campaign folder is self-contained and travels with
+  its own data. Don't do the per-campaign version just because it is the easy
+  one; if the answer is per-campaign, the answer is "stay on JSON".
 - Git repo, `.gitignore` (covering `.env`), and initial commit ("Initial commit:
   render stage (Step 1) complete") are DONE. `.env` now contains all five keys —
   `DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,
