@@ -49,9 +49,18 @@ lower-level function, so renderer claims are threaded in correctly.
    tools directly — this is an architectural constraint, not a bug to fix. Design is a
    manifest hand-off: ffmpeg produces authoritative cuts + manifest, agent session
    reads manifest, calls Higgsfield, writes results back; CLI/backend then verifies
-   those results against the brief rather than trusting them. Currently on Higgsfield's
-   free 14-day trial — check trial/billing status before relying on it, and don't
-   auto-call it without telling the user cost/status.
+   those results against the brief rather than trusting them. **The manifest
+   hand-off IS BUILT** — `clipper/polish.py`, the `polish-plan` / `polish-apply`
+   CLI subcommands, `config/higgsfield.yaml`, and `tests/test_polish.py`. It is
+   opt-in by construction: `run` never invokes it, you have to call the
+   subcommand.
+   **Billing reality as of 2026-08-03: the account is on the FREE plan with 10
+   credits — there is NO active trial and no days remaining.** An earlier version
+   of this doc claimed a live 14-day trial; that was stale, and the `balance` tool
+   disproved it. 10 credits will not cover meaningful generation, so treat this
+   step as unavailable until the plan changes. Always call `balance` first —
+   `config/higgsfield.yaml` is only an advisory local record — and never auto-call
+   Higgsfield without telling the user cost/status.
 
 ## LLM provider fallback chain (`llm_client.py`)
 
@@ -300,11 +309,14 @@ Neither of these is waiting on engineering work — don't start them speculative
   the **US-region** Model Studio console. Once that's done, flip the single
   `enabled=False` and re-run the guardrail scenario — it is the one tier that has
   never been verified.
-- **Step 4 (Higgsfield hand-off) and the SQLite migration.** Both deliberately not
-  started. Chat history stays in one `chat_history.json` per campaign via
-  `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic write-then-replace and
-  is meant to be swapped for SQLite behind the same methods. Higgsfield also needs a
-  cost/trial-status decision before anything calls it.
+- **Higgsfield credits.** The hand-off is built and tested, but the account is on
+  the free plan with 10 credits, so nothing can actually be generated through it.
+  Needs a plan change before the step is usable. Do not rebuild the hand-off — it
+  exists; check `clipper/polish.py` before assuming otherwise.
+- **The SQLite migration.** Deliberately not started. Chat history stays in one
+  `chat_history.json` per campaign via `ChatHistoryStore`, which mirrors
+  `ClipStateStore`'s atomic write-then-replace and is meant to be swapped for
+  SQLite behind the same methods.
 - Git repo, `.gitignore` (covering `.env`), and initial commit ("Initial commit:
   render stage (Step 1) complete") are DONE. `.env` now contains all five keys —
   `DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,

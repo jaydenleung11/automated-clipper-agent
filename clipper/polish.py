@@ -121,12 +121,28 @@ class TrialStatus:
 
     def warnings(self, today: Optional[date] = None) -> list[str]:
         out: list[str] = []
-        if self.plan.lower() not in {"trial", "free_trial", "unknown"}:
+        plan = self.plan.lower()
+        if plan in {"free", "free_plan", "none"}:
+            # Distinct from both "trial" and "paid". A free plan cannot run up a
+            # bill -- calls simply fail once the small credit allowance is gone.
+            # Reporting this as "may be BILLED" would send the user looking for
+            # a charge that cannot happen; reporting it as a trial would imply
+            # time remaining that does not exist. It is its own state.
+            out.append(
+                "Local record says plan is 'free' -- no trial window, and only a "
+                "small credit allowance. Calls will FAIL once credits run out "
+                "rather than being billed. Check `balance` for the credit count "
+                "before planning work that depends on this step."
+            )
+        elif plan not in {"trial", "free_trial", "unknown"}:
             out.append(
                 f"Local record says plan is '{self.plan}', not a free trial. "
                 f"Calls may be BILLED. Confirm with the `balance` tool before proceeding."
             )
         remaining = self.days_remaining(today)
+        if plan in {"free", "free_plan", "none"}:
+            # No trial window to expire; the credit warning above is the signal.
+            return out
         if remaining is None:
             out.append(
                 "Trial start date is not recorded in config/higgsfield.yaml, so "

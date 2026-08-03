@@ -82,6 +82,27 @@ unknown = TrialStatus(plan="trial", trial_start=None)
 w = unknown.warnings(today=date(2026, 8, 1))
 expect(any("not recorded" in x for x in w), "missing trial_start is reported, not guessed")
 
+# The free plan is its own state, not a trial and not a paid plan. On
+# 2026-08-03 `balance` reported {"credits": 10, "subscription_plan_type":
+# "free"} while config said `plan: trial`. Both of the other two messages are
+# actively wrong here: "may be BILLED" sends the user hunting a charge that
+# cannot happen on a free plan, and the trial wording implies days remaining
+# that do not exist.
+free = TrialStatus(plan="free", trial_start=None)
+w = free.warnings(today=date(2026, 8, 1))
+print(f"  free: {w}")
+expect(len(w) == 1, "the free plan reports exactly one thing, not a pile")
+expect(not any("BILLED" in x for x in w),
+       "a free plan is never described as billable -- calls fail, they do not charge")
+expect(not any("not recorded" in x or "Trial start" in x for x in w),
+       "a free plan has no trial window, so no expiry warning is emitted")
+expect(any("credits" in x.lower() for x in w),
+       "the free plan points at the credit allowance, which is the real limit")
+# Case-insensitivity matters: the value is free-form text out of a YAML file.
+expect(TrialStatus(plan="FREE").warnings(today=date(2026, 8, 1))
+       == free.warnings(today=date(2026, 8, 1)),
+       "plan matching is case-insensitive, as it is for the other states")
+
 print("\n=== manifest ===")
 camp = Path(tempfile.mkdtemp(prefix="polish_camp_"))
 out = camp / "output"
