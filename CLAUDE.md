@@ -98,6 +98,15 @@ the old head was parked, which would have destroyed the one signal built to make
 real downgrades visible. `PROVIDER_ENV_VARS` still covers all five — a parked
 tier's key must still be gitignored and redacted like any other.
 
+**Generalise that bug — it is a pattern, not a one-off.** It was code asking
+*"what was configured?"* when the honest question is *"what is actually in
+effect?"* Anywhere the code reaches for the original/default config instead of the
+one really being used, the same class of silent misreport is waiting. Two instances
+have already been caught and fixed: `provider_fallback` comparing to
+`PRIMARY_PROVIDER` instead of the live chain head, and the fallback banner naming
+the tier's *default* model instead of the **resolved** one. When adding anything
+that reports on provider state, ask which of the two you are reading.
+
 2. **Groq (acting primary)** — OpenAI-compatible client, key `GROQ_API_KEY`, base_url
    `https://api.groq.com/openai/v1`. Free tier, no trial expiration (rate-limited
    per-model, not credit-limited) — most durable fallback of the paid-key options.
@@ -167,6 +176,44 @@ per provider when a model id changes; do not assume this carries over.
 `check_requirement_compliance` in deterministic Python is the real backstop
 regardless of which model is talking.
 
+## Chat response contract — four guards, and what each prevents
+
+These exist because a client got them wrong or could have. Don't "simplify" any of
+them away; each one removes an inference that used to live in client code, where
+exactly one client did it correctly and every other would have read a missing
+verdict as a pass.
+
+- **`compliance_ran` / `edits_executed` / `compliance_complete`** (per turn).
+  Guards against *"an edit ran and its verdict went missing" being
+  indistinguishable from "no clip was modified"*. Both used to present as an empty
+  `compliance[]`, separable only by correlating `tool_calls[].mutating`
+  client-side. `compliance_complete: false` is the alarm state. `edits_executed`
+  counts only calls that reached the handler — a call rejected before dispatch (bad
+  JSON arguments, unknown tool) never touched a clip, and counting it would
+  manufacture a false alarm on every malformed tool call a free-tier model emits.
+  Do **not** reduce these to `len(compliance) > 0`; they are derived properties
+  precisely so they cannot drift from the arrays, and a test asserts they are not
+  stored fields.
+- **`ComplianceEntry` couples `status` and `report`.** Guards against *a badge
+  disagreeing with its own evidence*. `clean`/`violations` must carry a report;
+  `unverified` must not. Enforced in `__post_init__` in both directions, so the
+  bad states are unconstructible rather than merely unlikely. Build entries via
+  `ComplianceEntry.unverified()` / `.from_tool_result()`, never by hand —
+  `ToolResult.compliance` is `Optional`, so a tool can return `ok=True` with no
+  report, and `from_tool_result` degrades that to an honest `unverified` instead
+  of raising inside the guardrail or dressing it up as a pass.
+- **`reset` renamed to `reset_chat_history`.** Guards against *"transcript"
+  meaning two things*. It clears `chat_history.json` only; "transcript" everywhere
+  else in this repo means the faster-whisper SPEECH transcript, which this endpoint
+  cannot delete. `reset` is still accepted as a deprecated alias with a `warnings[]`
+  line; sending both with conflicting values is a 422, never a guess, because
+  guessing wrong silently destroys a conversation.
+- **`partial: true` inside the partial body.** Guards against *a failed turn being
+  mistaken for a successful one once detached from its error* — cached, logged,
+  replayed, forwarded. A partial is deliberately shape-identical to a 200 so one
+  renderer handles both; the marker is the only thing distinguishing them, and it
+  is present on both paths (`false` on a 200) so it can never be ambiguously absent.
+
 ## Non-negotiable invariants (do not "simplify" these away)
 
 - **Always re-render from original source footage, never from the last render.**
@@ -205,18 +252,59 @@ regardless of which model is talking.
   separate from this project deliberately.
 
 ## Known gaps / not yet verified
-- Transcript-driven caption path has NOT been tested against real speech — test
-  source so far is a sine wave (`--no-transcript` used honestly). Custom caption
-  text and required-text burn-in ARE verified. Unit tests exercise transcript-derived
-  cues on a re-cut window, but real-footage validation is still outstanding.
-- Higgsfield hand-off queue is unbuilt. The web dashboard and chat UI ARE built
-  (`clipper/dashboard.py` + `clipper/webui/`, mounted under `/ui`), but the review
-  page has only been exercised against a non-decodable fixture mp4 — the honest
-  "could not be probed → FAIL" path. Rendering is pass-through either way, but
-  real-footage validation of the review UI is still outstanding.
-- SQLite is still NOT built. Chat history persists as one `chat_history.json` per
-  campaign via `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic
-  write-then-replace and is meant to be swapped for SQLite behind the same methods.
+- **Transcript-driven caption path: now VALIDATED against real speech (2026-08-03),
+  and it FOUND A REAL BUG.** Method: Windows SAPI generated genuine spoken audio
+  (no internet sourcing — the hard boundary holds), muxed to a 25s 1080p source
+  with four hard cuts, run through the full pipeline with transcription ON.
+  faster-whisper transcribed it correctly, 4 cues were derived, cuts snapped to
+  speech boundaries, and the dashboard review page rendered the real clip
+  (PASS/PASS/PASS + 3 MANUAL, video streamed).
+  **The bug:** `wrap_caption` capped the line *count* but then joined every
+  leftover line into the last one with no length cap ("cram the rest into the
+  last"), so any cue longer than `max_chars_per_line * max_lines` produced an
+  unbounded final line that ran off BOTH edges of the frame. A 72-character spoken
+  sentence rendered as visibly cut-off text. It survived every prior test run
+  because the existing assertion was `len(lines) <= max_lines` — the line count was
+  always correct; only the length was wrong. Short custom captions and the
+  sine-wave fixture never reach the cram branch. **Fixed:** widen up to
+  `OVERFLOW_TOLERANCE` before truncating (the target is a readability figure, not
+  the frame edge — truncating a cue that only slightly exceeds it would be a worse
+  bug), then clamp every line unconditionally, which also covers a single
+  unbreakable token that greedy wrapping never splits. **`CaptionStyle.max_lines`
+  also went 2 → 3**: at 2, truncation stopped being a rare last resort and became
+  routine — 2 of 4 cues on the validation pass lost words to an ellipsis, versus
+  0 of 4 at three lines, because real spoken sentences simply need the room.
+  Required-text burn-in still wraps at 2 on purpose (it is short, and sits high
+  in frame where a third line would drift toward the visual centre).
+  Regression test is in
+  `tests/test_render.py` with an **absolute** 32-char bound measured off rendered
+  frames — deliberately not derived from `OVERFLOW_TOLERANCE`, because the first
+  version of that test computed its bound from the constant under test and was
+  therefore vacuous. Mutation-tested: disabling the clamp produces 3 failures.
+  **Caveat, do not overstate this:** the speech was TTS, which is cleaner than
+  human speech — no accents, overlap, or background noise. Validation against a
+  real recorded clip is still worth doing. ASR is also imperfect on TTS: whisper
+  heard "hook" as "look" twice, and that error propagates into both the burned
+  captions and the suggested post caption. Expected, not a bug, but worth knowing.
+- Real-footage validation of the review UI used a decodable clip for the first
+  time (previously only the non-decodable "could not be probed → FAIL" path).
+  Both paths are now exercised.
+- The web dashboard and chat UI ARE built (`clipper/dashboard.py` +
+  `clipper/webui/`, mounted under `/ui`).
+
+### Blocked on the user, not on the tool
+
+Neither of these is waiting on engineering work — don't start them speculatively.
+
+- **Qwen re-enable.** Needs payment info added, or free-tier-only mode disabled, in
+  the **US-region** Model Studio console. Once that's done, flip the single
+  `enabled=False` and re-run the guardrail scenario — it is the one tier that has
+  never been verified.
+- **Step 4 (Higgsfield hand-off) and the SQLite migration.** Both deliberately not
+  started. Chat history stays in one `chat_history.json` per campaign via
+  `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic write-then-replace and
+  is meant to be swapped for SQLite behind the same methods. Higgsfield also needs a
+  cost/trial-status decision before anything calls it.
 - Git repo, `.gitignore` (covering `.env`), and initial commit ("Initial commit:
   render stage (Step 1) complete") are DONE. `.env` now contains all five keys —
   `DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,

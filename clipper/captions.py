@@ -52,6 +52,16 @@ def _ass_escape(text: str) -> str:
     return r"\N".join(out)
 
 
+# How far past `max_chars_per_line` a line may run before it actually starts
+# leaving the safe area. `max_chars_per_line` is a readability target, not the
+# frame edge, so a cue that misses it by a little still renders fine and should
+# not be truncated. Calibrated against rendered 1080-wide frames at the default
+# style: 29 characters sits comfortably inside with margin to spare, 32 reaches
+# the frame edge with none. Kept at the measured-good figure rather than the
+# widest that technically fits, because platform UI overlays eat the edges.
+OVERFLOW_TOLERANCE = 1.15
+
+
 def wrap_caption(text: str, max_chars_per_line: int = 26, max_lines: int = 2) -> str:
     """Greedy word wrap into at most `max_lines` lines.
 
@@ -61,24 +71,58 @@ def wrap_caption(text: str, max_chars_per_line: int = 26, max_lines: int = 2) ->
     words = text.split()
     if not words:
         return ""
-    lines: list[str] = []
-    current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
-        if len(candidate) <= max_chars_per_line or not current:
-            current = candidate
-        else:
-            lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
 
-    if len(lines) > max_lines:
-        # Rebalance: keep the first (max_lines-1), cram the rest into the last.
-        head = lines[: max_lines - 1]
-        tail = " ".join(lines[max_lines - 1 :])
-        lines = head + [tail]
-    return r"\N".join(lines)
+    def greedy(width: int) -> list[str]:
+        out: list[str] = []
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if len(candidate) <= width or not current:
+                current = candidate
+            else:
+                out.append(current)
+                current = word
+        if current:
+            out.append(current)
+        return out
+
+    hard_max = int(max_chars_per_line * OVERFLOW_TOLERANCE)
+
+    def clamp(chunk: list[str]) -> str:
+        # No line may exceed hard_max, whatever path produced it. A single
+        # unbreakable token (a URL, a run-on hashtag) is never split by greedy
+        # wrapping -- `not current` lets it through at any length -- so without
+        # this the guarantee would hold for sentences and quietly fail for one
+        # long word.
+        return r"\N".join(
+            ln if len(ln) <= hard_max else ln[: max(1, hard_max - 1)].rstrip() + "…"
+            for ln in chunk
+        )
+
+    lines = greedy(max_chars_per_line)
+    if len(lines) <= max_lines:
+        return clamp(lines)
+
+    # Too many lines. Widen before giving up: `max_chars_per_line` is a
+    # readability target, not the hard edge of the frame, so a cue that misses
+    # it by a few characters still renders cleanly. Widen only as far as
+    # hard_max, which is where text actually starts leaving the safe area.
+    for width in range(max_chars_per_line + 1, hard_max + 1):
+        widened = greedy(width)
+        if len(widened) <= max_lines:
+            return clamp(widened)
+
+    # Genuinely too long to fit. Truncate the last line rather than cramming
+    # the remainder into it unbounded -- that is what this used to do, and it
+    # ran transcript-derived cues off BOTH edges of the frame. Invisible to
+    # tests using short custom captions; constant with real speech, where a
+    # spoken sentence is routinely 70+ characters. Losing the tail of a cue is
+    # recoverable (the full text is in the README and candidates.json); an
+    # unreadable burned-in caption is not.
+    lines = greedy(hard_max)
+    head = lines[: max_lines - 1]
+    tail = " ".join(lines[max_lines - 1 :])
+    return clamp(head + [tail])
 
 
 @dataclass
@@ -100,7 +144,14 @@ class CaptionStyle:
     margin_h: int = 60
     border_style: int = 1  # 1 = outline+shadow, 3 = opaque box
     max_chars_per_line: int = 26
-    max_lines: int = 2
+    # 3, not 2. Real spoken sentences routinely need a third line at these
+    # widths: on the TTS validation pass, 2 of 4 transcript-derived cues had to
+    # be truncated with an ellipsis at max_lines=2, and 0 of 4 at 3. Truncating
+    # is the last resort (it drops words the speaker said); adding a line is
+    # free here, since margin_v leaves room in a 1920-tall frame. Required-text
+    # burn-in still wraps at 2 deliberately -- it is short by nature and sits
+    # near the top, where a third line would drift into the visual centre.
+    max_lines: int = 3
 
     def to_style_line(self, name: str = "Default") -> str:
         return (
