@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title} - Clipper Agent</title>
+<link rel="stylesheet" href="/ui/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/ui/campaigns">Clipper Agent</a>
+  <nav class="nav">${nav}</nav>
+  <span class="boundary">Local tool. It never posts, submits, uploads or schedules anything.</span>
+</header>
+<div class="banners">${banners}</div>
+<main class="${main_class}">
+${body}
+</main>
+<footer class="footer">
+  Human review is always the final step. Watch the clip, confirm the manual items
+  yourself, then post it manually off this tool.
+</footer>
+<script src="/ui/static/app.js"></script>
+</body>
+</html>

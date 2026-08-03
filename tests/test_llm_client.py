@@ -24,6 +24,7 @@ import json
 import re
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -37,17 +38,18 @@ from clipper.tools import TOOL_SCHEMAS, ToolResult
 
 from clipper import llm_client
 from clipper.llm_client import (
-    API_KEY_ENV, CHAT_MODEL, COMPLIANCE_STATUSES, DASHSCOPE_BASE_URL,
+    ALL_PROVIDERS, API_KEY_ENV, CHAT_MODEL, COMPLIANCE_STATUSES,
+    DASHSCOPE_BASE_URL, DASHSCOPE_SINGAPORE_BASE_URL, PARKED_PROVIDERS,
     GEMINI_BASE_URL, GEMINI_MODEL, GROQ_BASE_URL, GROQ_MODEL,
     MUTATING_TOOLS, OLLAMA_CLOUD_BASE_URL, OLLAMA_MODEL, OPENAI_TOOLS,
     OPENROUTER_BASE_URL, OPENROUTER_MODEL, PRIMARY_PROVIDER, PROVIDER_CHAIN,
-    PROVIDER_ENV_VARS, QWEN_MODEL, CampaignNotFound, ChatEngine,
-    ChatHistoryStore, ChatTurnResult, ComplianceEntry, InvalidRequest,
-    LLMNotConfigured, ProviderChainExhausted, ProviderConfig, ProviderRouter,
-    ToolCallRecord, api_key_configured, build_dispatch, build_system_prompt,
-    configured_providers, is_auth_error, is_quota_error, provider_key_present,
-    redact, require_api_key, resolve_campaign_dir, to_openai_tools,
-    trim_history,
+    PROVIDER_ENV_VARS, QWEN_MODEL, TRANSIENT_RETRY_ATTEMPTS, CampaignNotFound,
+    ChatEngine, ChatHistoryStore, ChatTurnResult, ComplianceEntry,
+    InvalidRequest, LLMNotConfigured, ProviderChainExhausted, ProviderConfig,
+    ProviderRouter, ToolCallRecord, api_key_configured, build_dispatch,
+    build_system_prompt, configured_providers, is_auth_error, is_quota_error,
+    is_transient_server_error, provider_key_present, redact, require_api_key,
+    resolve_campaign_dir, retry_delay_s, to_openai_tools, trim_history,
 )
 
 fails = []
@@ -285,8 +287,14 @@ print("=== provider chain constants ===")
 
 expect(
     [p.name for p in PROVIDER_CHAIN]
+    == ["groq", "openrouter", "gemini", "ollama"],
+    f"the ACTIVE chain is in the mandated order (got {[p.name for p in PROVIDER_CHAIN]})",
+)
+expect(
+    [p.name for p in ALL_PROVIDERS]
     == ["qwen", "groq", "openrouter", "gemini", "ollama"],
-    f"the chain is in the mandated order (got {[p.name for p in PROVIDER_CHAIN]})",
+    f"every tier is still DEFINED, parked ones included -- parking must not "
+    f"delete provider code (got {[p.name for p in ALL_PROVIDERS]})",
 )
 expect(PRIMARY_PROVIDER is PROVIDER_CHAIN[0], "the primary is tier 1")
 expect(
@@ -297,14 +305,22 @@ expect(
     f"each tier names its own env var (got {PROVIDER_ENV_VARS})",
 )
 expect(
-    [p.base_url for p in PROVIDER_CHAIN] == [
-        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    [p.base_url for p in ALL_PROVIDERS] == [
+        # US, not Singapore: measured live, this project's DashScope key 401s
+        # on dashscope-intl and authenticates on dashscope-us.
+        "https://dashscope-us.aliyuncs.com/compatible-mode/v1",
         "https://api.groq.com/openai/v1",
         "https://openrouter.ai/api/v1",
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         "https://ollama.com/v1",
     ],
     "every base_url matches the provider's documented OpenAI-compatible host",
+)
+expect(
+    DASHSCOPE_SINGAPORE_BASE_URL
+    == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    and DASHSCOPE_SINGAPORE_BASE_URL != DASHSCOPE_BASE_URL,
+    "the Singapore host is kept, documented, and NOT the one in use",
 )
 # The stale-CLAUDE.md trap: Ollama here is the hosted Cloud service, not a
 # local app, and it does take a key.
@@ -313,7 +329,7 @@ expect("localhost" not in LLM_SOURCE and "11434" not in LLM_SOURCE,
        "nothing probes for a local Ollama app")
 expect("/api/v1" not in OLLAMA_CLOUD_BASE_URL, "Ollama Cloud is /v1, not /api/v1")
 expect(
-    PROVIDER_CHAIN[-1].env_var == "OLLAMA_API_KEY",
+    ALL_PROVIDERS[-1].env_var == "OLLAMA_API_KEY",
     "Ollama Cloud is keyed like every other tier",
 )
 expect(GEMINI_BASE_URL.endswith("/openai/") and "import google" not in LLM_SOURCE,
@@ -323,10 +339,50 @@ expect(GEMINI_MODEL.startswith("gemini-") and GROQ_MODEL and OPENROUTER_MODEL.en
 expect(GROQ_BASE_URL.endswith("/openai/v1") and OPENROUTER_BASE_URL.endswith("/api/v1"),
        "Groq and OpenRouter use their documented OpenAI-compatible paths")
 
-# Backwards-compatible aliases still point at the primary.
-expect(CHAT_MODEL == QWEN_MODEL == "qwen-plus", f"CHAT_MODEL aliases the primary (got {CHAT_MODEL!r})")
-expect(API_KEY_ENV == "DASHSCOPE_API_KEY", "API_KEY_ENV aliases the primary's variable")
-expect(DASHSCOPE_BASE_URL == PROVIDER_CHAIN[0].base_url, "the DashScope url constant is the primary's")
+# Backwards-compatible aliases still point at the primary -- the ACTIVE one.
+expect(CHAT_MODEL == GROQ_MODEL,
+       f"CHAT_MODEL aliases the active primary (got {CHAT_MODEL!r})")
+expect(API_KEY_ENV == "GROQ_API_KEY", "API_KEY_ENV aliases the active primary's variable")
+expect(QWEN_MODEL == "qwen-plus",
+       "the parked tier keeps its model constant -- parking is not deletion")
+expect(DASHSCOPE_BASE_URL == PARKED_PROVIDERS[0].base_url,
+       "the DashScope url constant is the parked tier's, and still wired up")
+
+# --- the regression that would silently mislead: "primary" drifting from the
+# --- head of the chain that is actually used.
+expect(PRIMARY_PROVIDER is PROVIDER_CHAIN[0],
+       f"PRIMARY_PROVIDER IS the active chain head (got "
+       f"{PRIMARY_PROVIDER.name!r} vs {PROVIDER_CHAIN[0].name!r})")
+expect(CHAT_MODEL == PROVIDER_CHAIN[0].model and API_KEY_ENV == PROVIDER_CHAIN[0].env_var,
+       "the primary aliases follow the active chain head, not a parked tier")
+expect(all(p.enabled for p in PROVIDER_CHAIN),
+       "no parked tier can appear in the active chain")
+expect(not any(p.enabled for p in PARKED_PROVIDERS),
+       "and nothing enabled is filed as parked")
+expect(tuple(PROVIDER_CHAIN) + tuple(PARKED_PROVIDERS) != ()
+       and {p.name for p in PROVIDER_CHAIN} | {p.name for p in PARKED_PROVIDERS}
+       == {p.name for p in ALL_PROVIDERS},
+       "active + parked accounts for every tier -- none can go missing")
+expect("PROVIDER_CHAIN: tuple[ProviderConfig, ...] = tuple(" in LLM_SOURCE,
+       "the active chain is DERIVED from the enabled flags, not hand-listed "
+       "(a hand-listed copy is what would let the two drift)")
+
+# --- parking is discoverable, reversible, and honest about why -------------
+expect([p.name for p in PARKED_PROVIDERS] == ["qwen"],
+       f"exactly the Qwen tier is parked (got {[p.name for p in PARKED_PROVIDERS]})")
+_qwen = PARKED_PROVIDERS[0]
+expect(_qwen.enabled is False, "the parked tier is switched off by one flag")
+expect(LLM_SOURCE.count("enabled=False") == 1,
+       "one switch, one place -- flipping it is the whole re-enable procedure")
+for _phrase in ("US-region", "AllocationQuota.FreeTierOnly", "free quota",
+                "enabled=True"):
+    expect(_phrase in _qwen.parked_reason,
+           f"the parked reason records {_phrase!r} so the next reader knows why")
+expect("never been verified" in _qwen.parked_reason,
+       "and warns that its guardrail behaviour stays UNVERIFIED")
+expect(_qwen.model == QWEN_MODEL and _qwen.env_var == "DASHSCOPE_API_KEY"
+       and _qwen.base_url == DASHSCOPE_BASE_URL,
+       "the parked tier is still fully configured, ready to switch back on")
 
 # One constant per provider, each written down exactly once.
 MODEL_IDS = [QWEN_MODEL, GROQ_MODEL, OPENROUTER_MODEL, GEMINI_MODEL, OLLAMA_MODEL]
@@ -334,11 +390,11 @@ expect(len(set(MODEL_IDS)) == 5, f"five distinct model ids (got {MODEL_IDS})")
 for mid in MODEL_IDS:
     expect(LLM_SOURCE.count(f'"{mid}"') == 1,
            f"model id {mid!r} is written down exactly once, as its constant")
-for url in [p.base_url for p in PROVIDER_CHAIN]:
+for url in [p.base_url for p in ALL_PROVIDERS] + [DASHSCOPE_SINGAPORE_BASE_URL]:
     expect(LLM_SOURCE.count(f'"{url}"') == 1,
            f"base_url {url!r} is written down exactly once")
 expect(
-    [p.model for p in PROVIDER_CHAIN] == MODEL_IDS,
+    [p.model for p in ALL_PROVIDERS] == MODEL_IDS,
     "the chain uses the named constants, not inline literals",
 )
 
@@ -880,19 +936,22 @@ for key in (
     expect(key in body, f"response carries {key!r}")
 expect(body["campaign_id"] == "shape", "campaign_id echoes back")
 expect(body["model"] == CHAT_MODEL, "the response names the model that answered")
-expect(body["provider"] == "qwen" and body["provider_fallback"] is False,
-       "the primary answering is reported as the primary, not as a fallback")
+expect(body["provider"] == PRIMARY_PROVIDER.name
+       and body["provider_fallback"] is False,
+       f"the primary answering is reported as the primary, not as a fallback "
+       f"(got {body['provider']!r}, fallback={body['provider_fallback']})")
 expect(
     [a["outcome"] for a in body["provider_chain"]] == ["answered", "answered"],
     "the attempt log has one entry per round-trip, all answered by one tier",
 )
 expect(
-    {a["provider"] for a in body["provider_chain"]} == {"qwen"},
+    {a["provider"] for a in body["provider_chain"]} == {PRIMARY_PROVIDER.name},
     "no tier other than the primary was consulted",
 )
 expect(
     set(body["provider_chain"][0]) == {
         "provider", "label", "model", "outcome", "detail", "model_source",
+        "attempts",
     },
     "provider_chain entries have a fixed key set",
 )
@@ -1162,6 +1221,11 @@ class AuthenticationError(Exception):
     status_code = 401
 
 
+class InternalServerError(Exception):
+    """The SDK's 5xx type. Deliberately carries NO status_code attribute, so
+    the transient predicate has to recognise it by class name alone."""
+
+
 expect(isinstance(llm_client._classify_upstream(RateLimitError("slow down")),
                   llm_client.UpstreamRateLimited),
        "a 429 becomes UpstreamRateLimited")
@@ -1169,9 +1233,10 @@ expect(isinstance(llm_client._classify_upstream(AuthenticationError("bad key sk-
                   LLMNotConfigured),
        "a 401 becomes a configuration error, not a generic 502")
 for _tier, _fake in FAKE_KEYS.items():
-    _cfg = {"dashscope": PROVIDER_CHAIN[0], "groq": PROVIDER_CHAIN[1],
-            "openrouter": PROVIDER_CHAIN[2], "google": PROVIDER_CHAIN[3],
-            "ollama": PROVIDER_CHAIN[4]}[_tier]
+    # ALL_PROVIDERS: a parked tier's key still has to be redacted like any other.
+    _cfg = {"dashscope": ALL_PROVIDERS[0], "groq": ALL_PROVIDERS[1],
+            "openrouter": ALL_PROVIDERS[2], "google": ALL_PROVIDERS[3],
+            "ollama": ALL_PROVIDERS[4]}[_tier]
     expect(_fake not in str(
         llm_client._classify_upstream(AuthenticationError(f"bad key {_fake}"), _cfg)),
         f"a {_tier} error echoing its key has it redacted before it reaches the client")
@@ -1181,7 +1246,7 @@ for _tier, _fake in FAKE_KEYS.items():
 expect(isinstance(llm_client._classify_upstream(RuntimeError("boom")), llm_client.UpstreamFailure),
        "anything else becomes UpstreamFailure")
 expect(
-    "Groq" in str(llm_client._classify_upstream(RuntimeError("boom"), PROVIDER_CHAIN[1])),
+    "Groq" in str(llm_client._classify_upstream(RuntimeError("boom"), ALL_PROVIDERS[1])),
     "a classified error names the tier it came from",
 )
 
@@ -1242,7 +1307,7 @@ expect(not is_quota_error(Boom(status_code=401)),
 expect(not is_quota_error(AuthenticationError("nope")),
        "an AuthenticationError does NOT trigger fallover")
 expect(not is_quota_error(Boom(status_code=500)),
-       "a 500 does NOT trigger fallover")
+       "a 500 is NOT quota -- it is retried in place first (see the 5xx section)")
 expect(not is_quota_error(Boom(status_code=404)), "a 404 does NOT trigger fallover")
 expect(not is_quota_error(Boom(status_code=422)), "a 422 does NOT trigger fallover")
 expect(not is_quota_error(TypeError("dispatch() got an unexpected keyword")),
@@ -1313,7 +1378,15 @@ class BadRequestClient(FakeClient):
         raise Boom("Invalid 'tools[0].function.parameters'", status_code=400)
 
 
-def chain_engine(session, clients, chain=PROVIDER_CHAIN, **kw):
+def chain_engine(session, clients, chain=ALL_PROVIDERS, **kw):
+    """Engine over a fixture chain.
+
+    ALL_PROVIDERS, not PROVIDER_CHAIN: these tests exercise chain *mechanics*
+    (fallover, retries, exhaustion), which need a stable multi-tier fixture and
+    must not silently change shape whenever a tier is parked. Whether the
+    SHIPPED chain is wired up correctly is asserted separately, against
+    PROVIDER_CHAIN, in the parked-tier section.
+    """
     history = ChatHistoryStore(session.output_dir / "chat_history.json")
     return ChatEngine(session, history, clients=clients, chain=chain, **kw)
 
@@ -1440,6 +1513,428 @@ with no_provider_keys():
                "and it lists every variable the user could set")
     except ProviderChainExhausted:
         expect(False, "an unconfigured chain should be llm_not_configured")
+
+
+# ==========================================================================
+print("\n=== 5xx is retried with backoff, THEN falls through ===")
+# ==========================================================================
+#
+# The one place a fall-through is preceded by a retry. Motivated by a real
+# observation: Ollama Cloud returned 503 "temporarily overloaded" twice on
+# gpt-oss:120b and answered normally on the third attempt. Treating that like a
+# 401 -- fail fast, never retry -- threw away a tier that was about to work.
+#
+# The clock is mocked throughout. A suite that really slept would be slow
+# enough that someone would eventually delete the retry to speed it up.
+
+
+class FakeClock:
+    """Records what it was asked to wait for, and waits for none of it."""
+
+    def __init__(self):
+        self.waits = []
+
+    def __call__(self, seconds):
+        self.waits.append(seconds)
+
+
+# --- the predicate ---------------------------------------------------------
+for _code in (500, 502, 503, 504, 529):
+    expect(is_transient_server_error(Boom(status_code=_code)),
+           f"{_code} is a transient server error -> retry, then fall through")
+expect(is_transient_server_error(Boom(status_code=503, body={
+    "error": "model 'gpt-oss:120b' is temporarily overloaded, please retry "
+             "shortly or try a different model"})),
+    "Ollama Cloud's real 503 body is classified as transient")
+expect(is_transient_server_error(InternalServerError("upstream blew up")),
+       "the SDK's InternalServerError type counts even without a status code")
+
+expect(not is_transient_server_error(Boom(status_code=429)),
+       "429 is quota, NOT transient -- it must not be retried into the ground")
+expect(not is_transient_server_error(Boom(status_code=401)),
+       "401 is not transient -- retrying a rejected credential cannot help")
+expect(not is_transient_server_error(Boom(status_code=403, body={
+    "error": {"message": "This model is not available to your project."}})),
+    "a permissions 403 is not transient")
+expect(not is_transient_server_error(Boom(status_code=400)),
+       "a 400 is not transient -- it is our bug and must surface at once")
+expect(not is_transient_server_error(Boom(status_code=404)), "404 is not transient")
+expect(not is_transient_server_error(llm_client.InvalidRequest("bad id")),
+       "our own ChatErrors are never transient")
+expect(not is_transient_server_error(TypeError("dispatch() got a bad kwarg")),
+       "a bug in our own code is not a transient upstream error")
+# Three predicates, three states, no overlap anywhere.
+for _exc in (Boom(status_code=429), Boom(status_code=401), Boom(status_code=403),
+             Boom(status_code=500), Boom(status_code=503), Boom(status_code=400)):
+    _hits = [is_quota_error(_exc), is_auth_error(_exc), is_transient_server_error(_exc)]
+    expect(sum(_hits) <= 1,
+           f"at most one of quota/auth/transient fires for "
+           f"{getattr(_exc, 'status_code', '?')} (got {_hits})")
+
+# --- the backoff curve -----------------------------------------------------
+expect(retry_delay_s(1) == 1.0, f"first backoff is 1s (got {retry_delay_s(1)})")
+expect(retry_delay_s(2) == 2.0, f"it doubles (got {retry_delay_s(2)})")
+expect(retry_delay_s(3) == 4.0, "...and keeps doubling: exponential, not linear")
+expect(retry_delay_s(9) == llm_client.TRANSIENT_RETRY_MAX_DELAY_S,
+       "the curve is capped so more attempts cannot become minutes of dead air")
+expect(retry_delay_s(0) == 0.0, "a nonsense attempt number waits, not crashes")
+expect(TRANSIENT_RETRY_ATTEMPTS == 3,
+       f"3 total attempts = 1 try + 2 retries (got {TRANSIENT_RETRY_ATTEMPTS})")
+
+
+class FlakyClient(FakeClient):
+    """5xx for the first `fails` calls, then behaves. Ollama Cloud, basically."""
+
+    def __init__(self, script, fails=2, status=503):
+        super().__init__(script)
+        self.fails = fails
+        self.status = status
+        # Counted separately from `requests`, because the success path defers
+        # to FakeClient.create, which appends to `requests` itself.
+        self.attempts_made = 0
+
+    def create(self, **kwargs):
+        self.attempts_made += 1
+        if self.attempts_made <= self.fails:
+            self.requests.append(kwargs)
+            raise Boom(
+                f"model is temporarily overloaded (attempt {self.attempts_made})",
+                status_code=self.status,
+            )
+        return super().create(**kwargs)
+
+
+# 1. Retried in place, then answers. No fallover at all.
+sess = FakeSession(tmp / "retry_ok", text_burned=True)
+clock = FakeClock()
+t1 = FlakyClient([FakeResponse(FakeMessage(content="Qwen, third time lucky."))], fails=2)
+t2 = FakeClient([FakeResponse(FakeMessage(content="I should never be reached."))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+res = eng.run_turn("hello", campaign_id="retry_ok")
+expect(res.provider == "qwen", f"the same tier answered after retrying (got {res.provider!r})")
+expect(res.provider_fallback is False,
+       "a tier that recovered on retry is NOT a downgrade -- no banner")
+expect(len(t1.requests) == 3, f"it was asked 3 times (got {len(t1.requests)})")
+expect(t2.requests == [], "the next tier was never touched -- the retry was enough")
+expect(res.provider_chain[0].outcome == "answered", "the outcome is 'answered'")
+expect(res.provider_chain[0].attempts == 3,
+       f"the attempt count is reported honestly (got {res.provider_chain[0].attempts})")
+expect(res.to_dict()["provider_chain"][0]["attempts"] == 3,
+       "and it reaches the caller in the JSON body")
+expect("third time lucky" in res.reply, "the recovered answer is passed through")
+
+# 2. The backoff really happened, and it really was exponential.
+expect(clock.waits == [1.0, 2.0],
+       f"it slept between attempts, exponentially (got {clock.waits})")
+expect(eng.router.slept == [1.0, 2.0], "the router records what it waited for")
+expect(any("retrying in" in n for n in eng.router.retry_notes),
+       "each retry is noted rather than being invisible")
+expect(any("not spent quota and not a bad key" in n for n in eng.router.retry_notes),
+       "the note says plainly what a 5xx is NOT, so nobody goes key-hunting")
+# Caught on a live Ollama Cloud call: the retry note was being filed under
+# model_notes, so the user was told a 503 was a "MODEL DISCOVERY" event -- a
+# confident wrong explanation for something that really happened.
+expect(eng.router.model_notes == [],
+       f"a 5xx retry is NOT a model-discovery event (got {eng.router.model_notes})")
+expect(any(w.startswith("PROVIDER RETRY:") for w in res.warnings),
+       "the retry is surfaced to the user under its own label")
+expect(not any("MODEL DISCOVERY" in w for w in res.warnings),
+       "and never under model discovery's")
+
+
+# 2b. The same note produced on two round-trips is reported once, not twice.
+#     Also live-observed: the de-dupe compared the bare note against a list of
+#     already-prefixed warnings, so it never matched anything.
+class FlakyEachRoundTrip(FakeClient):
+    """One 5xx before each real answer, so both round-trips retry identically."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.n = 0
+
+    def create(self, **kwargs):
+        self.n += 1
+        if self.n in (1, 3):
+            self.requests.append(kwargs)
+            raise Boom("temporarily overloaded", status_code=503)
+        return super().create(**kwargs)
+
+
+sess = FakeSession(tmp / "retry_dedupe", text_burned=False)
+clock = FakeClock()
+t1 = FlakyEachRoundTrip([
+    FakeResponse(FakeMessage(tool_calls=[
+        FakeToolCall("c1", "recut",
+                     json.dumps({"clip_id": "candidate_01", "start": 2.0}))])),
+    FakeResponse(FakeMessage(content="Done, with a violation.")),
+])
+eng = chain_engine(sess, {"qwen": t1}, sleep=clock)
+res = eng.run_turn("recut candidate_01", campaign_id="retry_dedupe")
+_retry_warnings = [w for w in res.warnings if w.startswith("PROVIDER RETRY:")]
+expect(clock.waits == [1.0, 1.0], f"both round-trips retried (got {clock.waits})")
+expect(len(_retry_warnings) == 1,
+       f"an identical note across round-trips is reported ONCE "
+       f"(got {len(_retry_warnings)})")
+expect(len([c for c in sess.calls if c[0] == "recut"]) == 1,
+       "and the edit still ran exactly once across both retries")
+
+# 3. Still 5xx after every attempt -> NOW fall through, with its own outcome.
+sess = FakeSession(tmp / "retry_exhausted", text_burned=True)
+clock = FakeClock()
+t1 = FlakyClient([], fails=99)
+t2 = FakeClient([FakeResponse(FakeMessage(content="Groq stepped in."))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+res = eng.run_turn("hello", campaign_id="retry_exhausted")
+expect(res.provider == "groq", "an unavailable tier falls through once retries are spent")
+expect(len(t1.requests) == TRANSIENT_RETRY_ATTEMPTS,
+       f"it got exactly its retry budget, no more (got {len(t1.requests)})")
+expect(len(clock.waits) == TRANSIENT_RETRY_ATTEMPTS - 1,
+       f"n attempts means n-1 sleeps -- no pointless wait after the last "
+       f"(got {len(clock.waits)})")
+expect(res.provider_chain[0].outcome == "upstream_unavailable",
+       f"a spent-retries 5xx is its OWN outcome (got {res.provider_chain[0].outcome!r})")
+expect(res.provider_chain[0].outcome != "quota_exhausted",
+       "an overloaded provider is not exhausted quota")
+expect(res.provider_chain[0].outcome != "misconfigured",
+       "...and it is not a rejected key either")
+expect(res.provider_chain[0].attempts == TRANSIENT_RETRY_ATTEMPTS,
+       "the attempt count says how hard we tried before giving up")
+
+# 4. The user is told the truth about WHY -- and not sent after a key or a bill.
+expect(any("PROVIDER UNAVAILABLE" in w for w in res.warnings),
+       "an unavailable tier gets its own distinct warning")
+_unavail = next(w for w in res.warnings if "PROVIDER UNAVAILABLE" in w)
+expect("Nothing is wrong with your key or your quota" in _unavail,
+       "the warning says there is nothing for the user to fix")
+expect("no key configured" not in res.reply,
+       "the fallback banner must NOT mislabel a 5xx tier as an unset key")
+expect("provider errored (5xx)" in res.reply,
+       f"the banner names the real reason (got {res.reply!r})")
+expect(set(llm_client.OUTCOME_REASONS) == {
+    "quota_exhausted", "upstream_unavailable", "misconfigured", "skipped_no_key"},
+    "every non-answering outcome has a rendered reason, in one place")
+for _outcome in re.findall(r'_record\(\s*config,\s*"(\w+)"', LLM_SOURCE):
+    expect(_outcome in llm_client.OUTCOME_REASONS or _outcome == "answered",
+           f"the router's {_outcome!r} outcome has a reason string "
+           f"(otherwise it renders as a lie)")
+
+# 5. 429 is NOT retried: a spent quota does not become unspent, and asking
+#    again burns more of it. It falls over on the first attempt, as before.
+sess = FakeSession(tmp / "quota_noretry", text_burned=True)
+clock = FakeClock()
+t1 = QuotaClient([])
+t2 = FakeClient([FakeResponse(FakeMessage(content="Groq here."))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+res = eng.run_turn("hello", campaign_id="quota_noretry")
+expect(len(t1.requests) == 1, f"a 429 tier is asked ONCE, not retried (got {len(t1.requests)})")
+expect(clock.waits == [], "no backoff is spent on a quota error")
+expect(res.provider_chain[0].outcome == "quota_exhausted",
+       "429 keeps its existing outcome -- the old rule is untouched")
+expect(res.provider == "groq", "and it still falls over immediately")
+
+# 6. 401 still fast-fails: retrying a rejected credential cannot help.
+sess = FakeSession(tmp / "auth_noretry", text_burned=True)
+clock = FakeClock()
+t1 = AuthFailClient([])
+t2 = FakeClient([FakeResponse(FakeMessage(content="Groq here."))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+res = eng.run_turn("hello", campaign_id="auth_noretry")
+expect(len(t1.requests) == 1, f"a 401 tier is asked ONCE (got {len(t1.requests)})")
+expect(clock.waits == [], "no backoff is spent on an auth failure")
+expect(res.provider_chain[0].outcome == "misconfigured",
+       "401 keeps its distinct 'misconfigured' outcome")
+
+# 7. A 400 is still not retried and still surfaces as itself.
+sess = FakeSession(tmp / "badreq_noretry", text_burned=True)
+clock = FakeClock()
+t1 = BadRequestClient([])
+t2 = FakeClient([FakeResponse(FakeMessage(content="never reached"))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+try:
+    eng.run_turn("hello", campaign_id="badreq_noretry")
+    expect(False, "a 400 still propagates")
+except llm_client.UpstreamFailure:
+    expect(len(t1.requests) == 1, "a 400 is asked once -- our bug is not retried")
+    expect(clock.waits == [], "and no backoff is wasted on it")
+    expect(t2.requests == [], "and the next tier still never masks it")
+
+# 8. Every tier 5xx -> a clean, explicit exhaustion error that blames the
+#    providers, not the user's setup.
+with no_provider_keys():
+    sess = FakeSession(tmp / "all_5xx", text_burned=True)
+    clock = FakeClock()
+    eng = chain_engine(sess, {"qwen": FlakyClient([], fails=99),
+                              "groq": FlakyClient([], fails=99)}, sleep=clock)
+    try:
+        eng.run_turn("hello", campaign_id="all_5xx")
+        expect(False, "an all-5xx chain raises")
+    except ProviderChainExhausted as exc:
+        _t = str(exc)
+        expect(exc.status_code == 503, "it is still a clean 503, not a generic 500")
+        expect("provider errored (5xx)" in _t,
+               f"the error says the providers were failing (got {_t!r})")
+        expect("MISCONFIGURED" not in _t,
+               "an all-5xx chain must not accuse the user's keys")
+        expect(all(k not in _t for k in FAKE_KEYS.values()),
+               "no key material of any tier's shape in the exhaustion error")
+
+# 9. THE ONE THAT MATTERS: a retry must never re-run a tool. The tier makes a
+#    mutating call, the edit renders, and only then does the provider start
+#    5xx-ing. The retry repeats the model round-trip -- not the edit.
+
+
+class ServerErrorAfterOneCall(FakeClient):
+    """Answers with a real edit once, then 5xxs until its budget runs out."""
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        if len(self.requests) == 1:
+            return FakeResponse(FakeMessage(tool_calls=[
+                FakeToolCall("c1", "recut",
+                             json.dumps({"clip_id": "candidate_01", "start": 2.0}))]))
+        raise Boom("temporarily overloaded", status_code=503)
+
+
+sess = FakeSession(tmp / "retry_noreplay", text_burned=False)
+clock = FakeClock()
+t1 = ServerErrorAfterOneCall([])
+t2 = FakeClient([FakeResponse(FakeMessage(content="Carrying on from there."))])
+eng = chain_engine(sess, {"qwen": t1, "groq": t2}, sleep=clock)
+res = eng.run_turn("recut candidate_01", campaign_id="retry_noreplay")
+
+_recuts = [c for c in sess.calls if c[0] == "recut"]
+expect(len(_recuts) == 1,
+       f"the edit ran EXACTLY once across 5xx retries AND the fallover "
+       f"(got {len(_recuts)})")
+expect(len([c for c in sess.calls if c[0] == "check_requirement_compliance"]) == 1,
+       "its Python compliance check also ran exactly once")
+expect(len(res.compliance) == 1, "one edit -> one verdict, not one per retry")
+expect(res.compliance[0].status == "violations",
+       "and the verdict survived the retries intact")
+expect(res.clips_changed == ["candidate_01"], "the clip is listed once")
+expect(len(t1.requests) == 1 + TRANSIENT_RETRY_ATTEMPTS,
+       f"one call for the edit, then the full retry budget on the next "
+       f"round-trip (got {len(t1.requests)})")
+_carried = t2.requests[0]["messages"]
+expect([m["role"] for m in _carried] == ["system", "user", "assistant", "tool"],
+       f"the accumulated messages were carried forward, not replayed "
+       f"(got {[m['role'] for m in _carried]})")
+
+
+# ==========================================================================
+print("\n=== a parked tier is absent, not failing -- and not a downgrade ===")
+# ==========================================================================
+#
+# The failure mode this section exists for: park the head of the chain, and
+# every single normal turn starts reporting `provider_fallback: true` with a
+# "NOT the primary" banner. The user is told they are on a degraded free tier
+# forever, for what is now ordinary operation -- and the one signal built to
+# make real downgrades visible becomes noise they learn to scroll past.
+
+# The SHIPPED chain, not the fixture one: this is about what actually ships.
+sess = FakeSession(tmp / "parked", text_burned=True)
+shipped = FakeClient([FakeResponse(FakeMessage(content="Groq, answering normally."))])
+eng = chain_engine(sess, {PRIMARY_PROVIDER.name: shipped}, chain=PROVIDER_CHAIN)
+res = eng.run_turn("hello", campaign_id="parked")
+
+expect(res.provider == "groq",
+       f"the head of the active chain answers (got {res.provider!r})")
+expect(res.provider_fallback is False,
+       "the new primary answering is NORMAL operation, not a fallback")
+expect(res.to_dict()["provider_fallback"] is False,
+       "...and the JSON body says so too")
+expect(res.reply == "Groq, answering normally.",
+       f"no banner is prepended to a primary answer (got {res.reply!r})")
+expect("NOT the primary" not in res.reply,
+       "the user is not told they were downgraded when they were not")
+expect(not any("Qwen" in w for w in res.warnings),
+       f"a parked tier produces no warning at all (got {res.warnings})")
+expect([a.provider for a in res.provider_chain] == ["groq"],
+       f"the parked tier is not even in the attempt log (got "
+       f"{[a.provider for a in res.provider_chain]})")
+expect(all(a.outcome != "misconfigured" for a in res.provider_chain),
+       "a parked tier is never reported as a credentials problem")
+expect(all(a.outcome != "skipped_no_key" for a in res.provider_chain),
+       "...nor as a missing key, which would send the user to fix a non-problem")
+expect(res.model == GROQ_MODEL, "the reported model is the active primary's")
+
+# A parked tier is skipped BEFORE any client is built, so a bad/absent key on
+# a parked tier cannot cost a request or an error.
+expect(shipped.requests and len(shipped.requests) == 1,
+       "exactly one provider request was made")
+expect("qwen" not in eng.router._clients,
+       "no client is ever constructed for a parked tier")
+
+# And a real downgrade is still loud, so the flag has not just been disabled.
+sess = FakeSession(tmp / "parked_real_fallover", text_burned=True)
+eng = chain_engine(sess, {"groq": QuotaClient([]),
+                          "openrouter": FakeClient([
+                              FakeResponse(FakeMessage(content="OpenRouter here."))])},
+                   chain=PROVIDER_CHAIN)
+res = eng.run_turn("hello", campaign_id="parked_real_fallover")
+expect(res.provider == "openrouter", "a genuine fallover still happens")
+expect(res.provider_fallback is True,
+       "a genuine downgrade is STILL flagged -- the signal is intact")
+expect("NOT the primary Groq" in res.reply,
+       f"and the banner names the CURRENT primary, not the parked one "
+       f"(got {res.reply[:120]!r})")
+expect("Qwen" not in res.reply,
+       "the parked tier is never named as the primary the user missed out on")
+
+# Re-enabling is genuinely one flag: flip it and the tier returns to the front.
+_reenabled = replace(PARKED_PROVIDERS[0], enabled=True)
+_restored = tuple(
+    p for p in (_reenabled,) + tuple(ALL_PROVIDERS[1:]) if p.enabled
+)
+expect(_restored[0].name == "qwen",
+       "flipping enabled=True puts Qwen back at the head of the chain")
+expect([p.name for p in _restored]
+       == ["qwen", "groq", "openrouter", "gemini", "ollama"],
+       f"...restoring the full documented order (got {[p.name for p in _restored]})")
+sess = FakeSession(tmp / "reenabled", text_burned=True)
+eng = chain_engine(sess, {"qwen": FakeClient([
+    FakeResponse(FakeMessage(content="Qwen is back."))]), }, chain=_restored)
+res = eng.run_turn("hello", campaign_id="reenabled")
+expect(res.provider == "qwen" and res.provider_fallback is False,
+       "a re-enabled Qwen answers as the primary, with no banner")
+expect(res.reply == "Qwen is back.", "and its reply is passed through clean")
+
+# --- /health and the startup print tell the same story ---------------------
+#
+# Asserted against the source rather than by importing server.py: importing it
+# pulls in the dashboard router and webui assets, which are owned by another
+# workstream. A test of the provider chain should not fail because their files
+# are mid-edit.
+expect('"provider": PRIMARY_PROVIDER.name' in SERVER_SOURCE,
+       "/health reports the ACTIVE primary, which follows the enabled flags")
+expect('"parked_providers"' in SERVER_SOURCE,
+       "/health lists parked tiers rather than letting them vanish silently")
+expect("parked_reason=p.parked_reason" in SERVER_SOURCE,
+       "...with the reason attached, so nobody hunts for a key problem")
+expect("for p in llm_client.PARKED_PROVIDERS" in SERVER_SOURCE,
+       "...derived from the same single source as the chain itself")
+expect('"providers": [' in SERVER_SOURCE
+       and "for p in PROVIDER_CHAIN" in SERVER_SOURCE,
+       "/health's `providers` lists only tiers that will actually be tried")
+expect("PARKED, will not be tried" in SERVER_SOURCE,
+       "the startup print announces parked tiers instead of hiding them")
+expect("llm_client.parked_summary(p)" in SERVER_SOURCE,
+       "...using the shared summariser, not its own truncation")
+# A naive .split(".") cut the reason in half at the dot inside
+# "AllocationQuota.FreeTierOnly", printing a sentence that stopped mid-word.
+_summary = llm_client.parked_summary(PARKED_PROVIDERS[0])
+expect(not _summary.endswith("AllocationQuota."),
+       f"the one-line summary does not split inside an error code (got ...{_summary[-40:]!r})")
+expect(0 < len(_summary) <= 155, f"the summary is one short line (len {len(_summary)})")
+expect("\n" not in _summary, "the summary really is one line")
+expect(llm_client.parked_summary(PRIMARY_PROVIDER) == "",
+       "an active tier summarises to nothing -- there is nothing to explain")
+expect("primary (answers first)" in SERVER_SOURCE,
+       "the startup print names which tier answers first")
+expect(all(p.parked_reason for p in PARKED_PROVIDERS),
+       "every parked tier carries a reason -- an unexplained one is a bug report")
+expect("parked_reason" not in json.dumps(PRIMARY_PROVIDER.to_dict()),
+       "an active tier carries no parked_reason to confuse the dashboard")
 
 
 # ==========================================================================
@@ -1674,7 +2169,7 @@ class CatalogueClient(FakeClient):
         self.models = FakeModels(ids_or_entries, raises)
 
 
-qwen_cfg, groq_cfg, or_cfg, gem_cfg, oll_cfg = PROVIDER_CHAIN
+qwen_cfg, groq_cfg, or_cfg, gem_cfg, oll_cfg = ALL_PROVIDERS
 
 # 1. The default wins whenever the provider actually offers it.
 r = llm_client.ModelResolver()
@@ -1998,7 +2493,7 @@ expect("after_tool_ok=false" in _notice2, "...and pointing at the structured fie
 print("\n=== router unit behaviour ===")
 # ==========================================================================
 
-two = PROVIDER_CHAIN[:2]
+two = ALL_PROVIDERS[:2]
 r = ProviderRouter(two, {"qwen": QuotaClient([]),
                          "groq": FakeClient([FakeResponse(FakeMessage(content="a")),
                                              FakeResponse(FakeMessage(content="b"))])})
@@ -2020,7 +2515,7 @@ class FussyClient(FakeClient):
 
 
 fussy = FussyClient([])
-r = ProviderRouter(PROVIDER_CHAIN[:1], {"qwen": fussy})
+r = ProviderRouter(ALL_PROVIDERS[:1], {"qwen": fussy})
 _, cfg = r.complete(messages=[], tools=[], parallel_tool_calls=False)
 expect(cfg.name == "qwen", "a provider that rejects an optional param still answers")
 expect("parallel_tool_calls" not in fussy.requests[-1],
@@ -2108,7 +2603,7 @@ _long = "x9y8z7 " * 200
 expect(len(llm_client.redact_provider_text(_long, _ollama))
        <= llm_client.OPAQUE_KEY_DETAIL_MAX_CHARS + 20,
        "an opaque-key tier's error text is truncated hard, not merely pattern-matched")
-expect(len(llm_client.redact_provider_text(_long, PROVIDER_CHAIN[0]))
+expect(len(llm_client.redact_provider_text(_long, ALL_PROVIDERS[0]))
        <= llm_client.PROVIDER_DETAIL_MAX_CHARS + 20,
        "every tier's error text is length-capped")
 expect("truncated" in llm_client.redact_provider_text(_long, _ollama),
@@ -2143,7 +2638,7 @@ with no_provider_keys():
         expect("sk-" not in text, "the error contains no key material")
     # A tier with no key is refused before any client is constructed.
     try:
-        llm_client.build_provider_client(PROVIDER_CHAIN[1], project_root=tmp)
+        llm_client.build_provider_client(ALL_PROVIDERS[1], project_root=tmp)
         expect(False, "an unconfigured tier refuses to build a client")
     except LLMNotConfigured as exc:
         expect("GROQ_API_KEY" in str(exc) and "sk-" not in str(exc),
@@ -2171,11 +2666,20 @@ expect(
     "never post" in LLM_SOURCE.lower() or "posts, submits" in LLM_SOURCE.lower(),
     "the chat loop states the never-post boundary in its own docstring",
 )
-# The only outbound hosts this module knows about are the chain's five.
+# The only outbound hosts this module knows about are every tier's base_url --
+# parked tiers included, since their config is still here -- plus the Singapore
+# DashScope host, which is deliberately kept as a documented alternative for a
+# future Singapore-issued key and is NOT called by anything.
 urls = set(re.findall(r"https?://[^\s\"'`]+", LLM_SOURCE))
+_allowed = {p.base_url for p in ALL_PROVIDERS} | {DASHSCOPE_SINGAPORE_BASE_URL}
 expect(
-    urls == {p.base_url for p in PROVIDER_CHAIN},
-    f"the chat loop knows exactly the five chain URLs and nothing else (got {sorted(urls)})",
+    urls == _allowed,
+    f"the chat loop knows exactly the chain's hosts and nothing else "
+    f"(unexpected: {sorted(urls - _allowed)})",
+)
+expect(
+    DASHSCOPE_SINGAPORE_BASE_URL not in {p.base_url for p in ALL_PROVIDERS},
+    "the Singapore host is documentation only -- no tier is pointed at it",
 )
 expect('host: str = HOST' in SERVER_SOURCE and 'HOST = "127.0.0.1"' in SERVER_SOURCE,
        "the server binds loopback only -- there is no auth layer in Step 2")

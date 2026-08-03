@@ -9,13 +9,21 @@ Providers
 An ordered fallback chain, every tier reached through the same
 OpenAI-compatible `openai` package pointed at that tier's `base_url`:
 
-    1. Qwen / DashScope (primary)   DASHSCOPE_API_KEY
-    2. Groq                         GROQ_API_KEY
-    3. OpenRouter                   OPENROUTER_API_KEY
-    4. Google AI Studio (Gemini)    GOOGLE_API_KEY   (OpenAI-compat endpoint)
-    5. Ollama Cloud (last resort)   OLLAMA_API_KEY   (the hosted ollama.com
+    1. Groq (primary)               GROQ_API_KEY
+    2. OpenRouter                   OPENROUTER_API_KEY
+    3. Google AI Studio (Gemini)    GOOGLE_API_KEY   (OpenAI-compat endpoint)
+    4. Ollama Cloud (last resort)   OLLAMA_API_KEY   (the hosted ollama.com
                                                       service, not a self-hosted
                                                       Ollama app on a local port)
+
+    -- Qwen / DashScope             DASHSCOPE_API_KEY -- PARKED, see
+                                    ALL_PROVIDERS. Its config is intact and
+                                    `enabled=True` puts it back at the head.
+
+`ALL_PROVIDERS` is every tier; `PROVIDER_CHAIN` is the ones switched on, and
+`PRIMARY_PROVIDER` is the head of *that*. A parked tier is never built, never
+called, and never counted as a failure or a downgrade -- so the tier that now
+answers first is reported as the primary it is, not as a permanent fallback.
 
 One model constant per tier, each written down exactly once -- but note those
 constants are **defaults, not the final word**. Free-tier catalogues churn, and
@@ -34,12 +42,29 @@ OpenAI-style function calling for all five (`tools=[{"type": "function",
 `.function.arguments` is a JSON *string*). There is no per-provider schema fork
 and no routing service -- just a list, tried in order.
 
-Falling through is deliberately narrow (`is_quota_error`): HTTP 429 and
-quota/credit-exhausted responses only. A 400, a malformed schema, a bug in our
-own dispatch, or an internal error surfaces as itself rather than being masked
-by the next provider answering. A 401 means that tier is *misconfigured*: it is
-skipped with its own distinct warning, never counted as spent quota. A tier
-whose env var is absent is skipped before any request is made.
+Falling through is deliberately narrow, and there are exactly two triggers,
+each with its own named predicate:
+
+  * `is_quota_error` -- HTTP 429 and quota/credit-exhausted responses. Falls
+    through immediately: asking a spent tier again just burns more of a quota
+    that is already gone.
+  * `is_transient_server_error` -- 5xx. Retried in place first, with
+    exponential backoff (`TRANSIENT_RETRY_ATTEMPTS` attempts), and only if the
+    tier is *still* failing does the chain move on. An overloaded upstream is
+    not exhausted quota and not a bad key; it is usually just busy. Live
+    evidence: Ollama Cloud returned 503 "temporarily overloaded" twice on
+    `gpt-oss:120b` and then answered normally on the third attempt.
+
+Everything else surfaces as itself. A 400, a malformed schema, a bug in our own
+dispatch: raised, never masked by the next provider answering. A 401 means that
+tier is *misconfigured*: it is skipped immediately with its own distinct
+warning, no retry (retrying a rejected credential cannot help) and never
+counted as spent quota. A tier whose env var is absent is skipped before any
+request is made.
+
+The four fall-through outcomes are kept distinct in `provider_chain[].outcome`
+-- `quota_exhausted`, `upstream_unavailable`, `misconfigured`,
+`skipped_no_key` -- because they need four different things from the user.
 
 The four rules this file exists to enforce
 ------------------------------------------
@@ -77,6 +102,7 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -96,9 +122,21 @@ from .tools import TOOL_SCHEMAS, CampaignSession, ToolResult
 #    throughout Model Studio's OpenAI-compatibility guide, listed as Function
 #    Calling capable.
 QWEN_MODEL = "qwen-plus"
-# International (Singapore) OpenAI-compatible endpoint. A key issued for the
-# mainland-China endpoint will not work against this host.
-DASHSCOPE_BASE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+# Model Studio has SEVERAL regional hosts, and a key is scoped to the region of
+# the workspace that issued it -- "international" is not one endpoint. Measured
+# 2026-08-02 with this project's key:
+#
+#   dashscope.aliyuncs.com       (Beijing)    401 invalid_api_key
+#   dashscope-intl.aliyuncs.com  (Singapore)  401 invalid_api_key  <- was here
+#   dashscope-us.aliyuncs.com    (US)         200 on /models       <- is here
+#
+# So the intl host was 401ing a key that is genuinely valid, just US-scoped.
+# Keep the Singapore URL written down: if a Singapore-issued key ever replaces
+# this one, that is the host to come back to.
+DASHSCOPE_SINGAPORE_BASE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+DASHSCOPE_BASE_URL = "https://dashscope-us.aliyuncs.com/compatible-mode/v1"
+# `qwen-plus` is present in the US catalogue too, so the model constant is
+# unchanged by the region switch.
 
 # 2. Groq lists this on its production-models table and in its tool-use docs as
 #    tool-use capable. Free tier is rate-limited rather than credit-limited,
@@ -133,8 +171,19 @@ ENV_FILE_NAME = ".env"
 REQUEST_TIMEOUT_S = 60.0
 
 # Zero on purpose -- see build_provider_client. The SDK's own 429 retry would
-# spend more of an already-exhausted free quota before our fallover triggers.
+# spend more of an already-exhausted free quota before our fallover triggers,
+# and it would also duplicate the 5xx backoff below. Retry policy lives in
+# exactly one place: this module.
 SDK_RETRIES = 0
+
+# 5xx retry budget, per tier, per model round-trip. Total attempts, so 3 means
+# one try plus two retries. Small on purpose: this runs inside a user's chat
+# turn, and there are four more tiers waiting behind this one.
+TRANSIENT_RETRY_ATTEMPTS = 3
+# Exponential: 1s, then 2s. Capped so a future bump to more attempts cannot
+# quietly turn into a minute of dead air.
+TRANSIENT_RETRY_BASE_DELAY_S = 1.0
+TRANSIENT_RETRY_MAX_DELAY_S = 8.0
 
 
 @dataclass(frozen=True)
@@ -153,6 +202,13 @@ class ProviderConfig:
     # pattern cannot pin it. Text this provider sends back is truncated hard
     # instead of being trusted to pattern matching.
     opaque_key: bool = False
+    # False PARKS the tier: it stays fully implemented and fully configured
+    # here, but is left out of the active chain, so it is never built, never
+    # called, and never reported as a failure or a fallback. Flipping this one
+    # word back to True is the entire re-enable procedure. `parked_reason`
+    # records why in the code itself, where the next reader will actually be.
+    enabled: bool = True
+    parked_reason: str = ""
     # Selection rules used only when the default id is missing from the live
     # catalogue. `requires` are substrings an id MUST contain; `excludes` rule
     # out non-chat models; `prefers` is an ordered shortlist tried first.
@@ -173,15 +229,37 @@ class ProviderConfig:
         }
 
 
-# Tried strictly in this order. First entry is the primary.
-PROVIDER_CHAIN: tuple[ProviderConfig, ...] = (
+# Every tier this project knows how to talk to, in preference order. Some may
+# be PARKED via the `enabled` flag -- see PROVIDER_CHAIN just below, which is the
+# subset actually used. Nothing is deleted when a tier is parked, so turning it
+# back on is a one-word edit rather than an archaeology exercise.
+ALL_PROVIDERS: tuple[ProviderConfig, ...] = (
     ProviderConfig(
         name="qwen",
         label="Qwen / DashScope",
         env_var="DASHSCOPE_API_KEY",
         base_url=DASHSCOPE_BASE_URL,
         model=QWEN_MODEL,
-        where_to_get_a_key="the Alibaba Cloud Model Studio console (international)",
+        where_to_get_a_key="the Alibaba Cloud Model Studio console (US region)",
+        # ---------------------------------------------------------------
+        # PARKED. Flip this to True to put Qwen back at the head of the chain.
+        # That is the only change needed; everything else about this tier is
+        # intact and still tested.
+        enabled=False,
+        # ---------------------------------------------------------------
+        parked_reason=(
+            "the configured DASHSCOPE_API_KEY is scoped to the US-region "
+            "Model Studio workspace (it 401s on the Singapore and Beijing "
+            "hosts but authenticates on dashscope-us), AND that account's "
+            "free quota is spent: every model returns HTTP 403 "
+            "AllocationQuota.FreeTierOnly, 'The free quota has been "
+            "exhausted'. Both had to be true for this tier to work, and the "
+            "second one needs a billing change, not a code change. To "
+            "re-enable: add payment information, or disable 'use free tier "
+            "only' mode, in the US-region Model Studio console -- then set "
+            "enabled=True here. Guardrail behaviour on this tier has never "
+            "been verified and must NOT be assumed from any other tier."
+        ),
         model_requires=("qwen",),
         model_excludes=("vl", "audio", "omni", "ocr", "embedding", "asr", "tts",
                         "coder", "math", "image", "mt-"),
@@ -241,13 +319,32 @@ PROVIDER_CHAIN: tuple[ProviderConfig, ...] = (
     ),
 )
 
+# The chain actually used, in order: every tier that is not parked. Derived,
+# never hand-maintained, so "which tiers ship" and "which tier is primary" can
+# never drift apart -- the parked tier being silently treated as primary would
+# make normal operation look like a permanent downgrade.
+PROVIDER_CHAIN: tuple[ProviderConfig, ...] = tuple(
+    p for p in ALL_PROVIDERS if p.enabled
+)
+
+# Tiers that exist but are switched off, with their reasons. Reported by
+# /health so a parked tier is visible and explained rather than just absent.
+PARKED_PROVIDERS: tuple[ProviderConfig, ...] = tuple(
+    p for p in ALL_PROVIDERS if not p.enabled
+)
+
+# The head of the ACTIVE chain. Not ALL_PROVIDERS[0] -- if the first tier is
+# parked, the primary is whatever really answers first.
 PRIMARY_PROVIDER: ProviderConfig = PROVIDER_CHAIN[0]
 
 # Backwards-compatible aliases for the primary tier. Derived, never re-typed,
 # so the model id and env var still exist in exactly one place each.
 CHAT_MODEL = PRIMARY_PROVIDER.model
 API_KEY_ENV = PRIMARY_PROVIDER.env_var
-PROVIDER_ENV_VARS: tuple[str, ...] = tuple(p.env_var for p in PROVIDER_CHAIN)
+# Every variable this project knows about, parked tiers included: this drives
+# secret-hygiene checks and the "nothing is configured" message, and a parked
+# tier's key still needs to be gitignored and redacted like any other.
+PROVIDER_ENV_VARS: tuple[str, ...] = tuple(p.env_var for p in ALL_PROVIDERS)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CAMPAIGNS_DIR = PROJECT_ROOT / "campaigns"
@@ -341,10 +438,13 @@ class UpstreamFailure(ChatError):
 
 
 class ProviderChainExhausted(ChatError):
-    """Every tier was skipped or out of quota. Names each one and why.
+    """No tier answered: each was skipped, spent, rejected, or 5xx-ing.
 
     Deliberately its own code rather than a generic 500: "all five free tiers
     are spent" and "the server has a bug" are different problems for the user.
+    The message names every tier and which of the four it was, so a chain that
+    failed because every provider was overloaded does not read as a billing
+    problem.
     """
 
     status_code = 503
@@ -477,6 +577,20 @@ def load_env_file(project_root: Optional[Path] = None) -> Optional[str]:
     return None
 
 
+def parked_summary(config: ProviderConfig, max_chars: int = 150) -> str:
+    """One short line saying why a tier is parked; full text in `parked_reason`.
+
+    Splits on ". " rather than "." so it does not cut a reason in half at the
+    dot inside an error code like `AllocationQuota.FreeTierOnly` -- which is
+    exactly what a naive split did, producing a sentence that stopped mid-word.
+    """
+    text = " ".join(config.parked_reason.split())
+    head = text.split(". ")[0]
+    if len(head) > max_chars:
+        head = head[:max_chars].rstrip() + "..."
+    return head
+
+
 def provider_key_present(config: ProviderConfig) -> bool:
     """True when this tier's key is set. Returns a bool, never the key."""
     return bool(os.environ.get(config.env_var, "").strip())
@@ -506,11 +620,19 @@ def require_api_key(project_root: Optional[Path] = None) -> None:
         f"       {i}. {p.env_var:<20} {p.label} ({p.where_to_get_a_key})"
         for i, p in enumerate(PROVIDER_CHAIN, start=1)
     )
+    # Parked tiers are listed too, but separately and marked as switched off --
+    # otherwise a user sets that key, gets nothing, and has no way to find out
+    # why. Setting it is genuinely not the fix.
+    parked = "".join(
+        f"\n       (parked, not tried: {p.env_var:<20} {p.label} -- "
+        f"{parked_summary(p)})"
+        for p in PARKED_PROVIDERS
+    )
     raise LLMNotConfigured(
-        "No LLM provider is configured: none of the fallback chain's keys are "
+        "No LLM provider is configured: none of the active chain's keys are "
         "set.\n"
         f"  -> Create {root / ENV_FILE_NAME} with at least one of these lines "
-        f"(the chain is tried top to bottom):\n{tiers}\n"
+        f"(the chain is tried top to bottom):\n{tiers}{parked}\n"
         f"  -> {ENV_FILE_NAME} is already gitignored; "
         f"see {ENV_FILE_NAME}.example for the expected variable names.\n"
         "  -> This tool never generates, stores, or transmits your keys "
@@ -1212,6 +1334,15 @@ def _accumulate_usage(total: dict, response: Any) -> None:
 # 429 is unambiguous everywhere in the chain.
 QUOTA_STATUS_CODES = frozenset({429})
 
+# 5xx: the provider is having a bad time, which is neither our fault nor the
+# user's. Retried in place before the chain moves on -- see
+# `is_transient_server_error`. 529 is an "overloaded" code used by several
+# OpenAI-compatible hosts.
+TRANSIENT_STATUS_CODES = frozenset({500, 502, 503, 504, 529})
+
+# SDK exception classes that mean 5xx without always carrying a status code.
+_TRANSIENT_EXCEPTION_NAMES = frozenset({"InternalServerError"})
+
 # 402/403 are only quota when the body says so -- a plain 403 is a permissions
 # problem, which is a misconfigured tier, not a spent one.
 QUOTA_IF_BODY_SAYS_SO_STATUS_CODES = frozenset({402, 403})
@@ -1233,6 +1364,12 @@ QUOTA_ERROR_CODES = frozenset({
     "arrearage",  # DashScope: account in arrears
     "prepaid_bill_overdue",
     "free_tier_exhausted",
+    # Observed live from DashScope (US region, 2026-08-02): a 403 whose `code`
+    # and `type` are both this, message "The free quota has been exhausted".
+    # It was only classified as quota by accident, because the message happens
+    # to contain the substring "free tier" further along. Pinning the code
+    # makes it deliberate.
+    "allocationquota.freetieronly",
 })
 
 # Phrases that make a 402/403 a quota problem rather than a permissions one.
@@ -1251,6 +1388,7 @@ QUOTA_BODY_PHRASES = (
     "daily limit",
     "rate limit",
     "resource has been exhausted",
+    "free quota has been exhausted",  # DashScope, observed live
     "arrears",
     "overdue",
     # Observed live from Ollama Cloud: a 403 reading "this model requires a
@@ -1337,6 +1475,52 @@ def is_quota_error(exc: Exception) -> bool:
         text = _error_text(exc)
         return any(phrase in text for phrase in QUOTA_BODY_PHRASES)
     return False
+
+
+def is_transient_server_error(exc: Exception) -> bool:
+    """True for a 5xx: the tier is broken or busy right now, not spent or wrong.
+
+    Its own state, deliberately separate from `is_quota_error` and
+    `is_auth_error`, because the right response differs:
+
+      * quota  -> move on at once; asking again cannot help.
+      * auth   -> skip at once; asking again cannot help either.
+      * 5xx    -> ask AGAIN, with backoff, before giving up on the tier.
+
+    This is the one place a fall-through can be preceded by a retry. It is
+    narrow on purpose: HTTP 5xx status codes only. A dropped connection or a
+    client-side timeout is *not* included -- we cannot tell whether the
+    provider processed that request, and the model call is the only thing that
+    would be repeated, so silence about it is the honest default.
+
+    Note 529 is in the set: several OpenAI-compatible hosts use it for
+    "overloaded", which is the same condition as 503 with a different number.
+    """
+    if isinstance(exc, ChatError):
+        return False
+    # A 5xx is never quota and never auth; those are 4xx. Checking anyway keeps
+    # the three predicates provably disjoint even if a provider mislabels.
+    if is_quota_error(exc):
+        return False
+    status = _status_code_of(exc)
+    if status is not None and status in TRANSIENT_STATUS_CODES:
+        return True
+    return type(exc).__name__ in _TRANSIENT_EXCEPTION_NAMES
+
+
+def retry_delay_s(attempt: int) -> float:
+    """Backoff before retry number `attempt` (1-based). Pure, so it is testable.
+
+    Exponential, capped, and deliberately without jitter: the attempt count is
+    tiny, there is exactly one client, and a deterministic delay is one the
+    tests can assert on exactly rather than approximately.
+    """
+    if attempt < 1:
+        return 0.0
+    return min(
+        TRANSIENT_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
+        TRANSIENT_RETRY_MAX_DELAY_S,
+    )
 
 
 def is_auth_error(exc: Exception) -> bool:
@@ -1570,6 +1754,20 @@ MODEL_RESOLVER = ModelResolver()
 # --------------------------------------------------------------------------
 
 
+# Why a tier did not answer, in words, in one place. Two call sites render this
+# -- the exhaustion error and the user-facing fallback banner -- and they used
+# to spell it out separately with an if/else chain that fell through to "no key
+# configured" for anything it did not recognise. Adding an outcome would have
+# silently mislabelled it as a missing key.
+OUTCOME_REASONS: dict[str, str] = {
+    "quota_exhausted": "out of quota / rate limited",
+    "upstream_unavailable": "provider errored (5xx) and was still failing after "
+                            "retries",
+    "misconfigured": "credentials rejected",
+    "skipped_no_key": "no key configured",
+}
+
+
 @dataclass
 class ProviderAttempt:
     """One tier's outcome this turn. Goes straight into the response body."""
@@ -1577,11 +1775,15 @@ class ProviderAttempt:
     provider: str
     label: str
     model: str
-    # answered | quota_exhausted | misconfigured | skipped_no_key
+    # One of OUTCOME_REASONS' keys, or "answered". Four distinct failure
+    # outcomes, because they need four different things from the user: top up /
+    # wait, wait for the provider, fix a key, set a key.
     outcome: str
     detail: str = ""
     # default | discovered | default_after_discovery_failed
     model_source: str = "default"
+    # How many HTTP attempts this tier got. >1 only when a 5xx was retried.
+    attempts: int = 1
 
     def to_dict(self) -> dict:
         return {
@@ -1591,6 +1793,7 @@ class ProviderAttempt:
             "outcome": self.outcome,
             "detail": self.detail,
             "model_source": self.model_source,
+            "attempts": self.attempts,
         }
 
 
@@ -1612,6 +1815,8 @@ class ProviderRouter:
         project_root: Optional[Path] = None,
         resolver: Optional[ModelResolver] = None,
         discover_models: bool = True,
+        retry_attempts: int = TRANSIENT_RETRY_ATTEMPTS,
+        sleep: Optional[Callable[[float], None]] = None,
     ):
         self.chain: list[ProviderConfig] = list(
             PROVIDER_CHAIN if chain is None else chain
@@ -1629,7 +1834,21 @@ class ProviderRouter:
         self.resolver = resolver if resolver is not None else MODEL_RESOLVER
         self.discover_models = discover_models
         self.model_notes: list[str] = []
+        # Kept separate from `model_notes` on purpose. A 503 retry has nothing
+        # to do with model discovery, and folding it in labelled it
+        # "MODEL DISCOVERY:" to the user -- a wrong explanation for a real
+        # event, which is the same class of bug as a silent downgrade.
+        self.retry_notes: list[str] = []
         self._resolved_this_turn: dict[str, ModelResolution] = {}
+        # 5xx retry policy. `sleep` is injected so tests can assert on the
+        # backoff without actually waiting -- a suite that really slept would
+        # get slow enough that someone would eventually turn the retry off.
+        self.retry_attempts = max(1, int(retry_attempts))
+        self._sleep: Callable[[float], None] = (
+            sleep if sleep is not None else time.sleep
+        )
+        # Every backoff waited, in order. Diagnostic, and what the tests read.
+        self.slept: list[float] = []
 
     # -- helpers ---------------------------------------------------------
 
@@ -1659,6 +1878,7 @@ class ProviderRouter:
         detail: str = "",
         model: Optional[str] = None,
         model_source: str = "",
+        attempts: int = 1,
     ) -> None:
         resolution = self._resolved_this_turn.get(config.name)
         self.attempts.append(
@@ -1674,6 +1894,7 @@ class ProviderRouter:
                 detail=redact_provider_text(detail, config) if detail else "",
                 model_source=model_source
                 or (resolution.source if resolution else "default"),
+                attempts=attempts,
             )
         )
 
@@ -1719,14 +1940,58 @@ class ProviderRouter:
             )
             return self._post(config, dict(kwargs, model=retry.model))
 
+    def _call_with_retries(
+        self, config: ProviderConfig, kwargs: dict
+    ) -> tuple[Any, int]:
+        """`_call_once`, retried with exponential backoff on 5xx only.
+
+        Returns (response, attempts_made) so the attempt count can be reported
+        rather than inferred.
+
+        Safe to retry, and this is the reason the retry lives *here* rather than
+        around a whole turn: the only thing repeated is the model round-trip.
+        No tool has run yet at this point, and tool results already in
+        `messages` are carried in as data. A retry can no more re-render a clip
+        than a fallover can.
+
+        Quota, auth, 400s and our own errors all leave on the first attempt --
+        repeating them just wastes the user's time on a failure that is already
+        final.
+        """
+        last: Exception
+        for attempt in range(1, self.retry_attempts + 1):
+            try:
+                return self._call_once(config, kwargs), attempt
+            except ChatError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - classified, never swallowed
+                if not is_transient_server_error(exc):
+                    raise
+                last = exc
+                if attempt >= self.retry_attempts:
+                    break
+                delay = retry_delay_s(attempt)
+                self.retry_notes.append(
+                    f"{config.label} returned a transient server error "
+                    f"(HTTP {_status_code_of(exc) or '5xx'}) on attempt "
+                    f"{attempt} of {self.retry_attempts}; retrying in "
+                    f"{delay:g}s. This is the provider being busy, not spent "
+                    f"quota and not a bad key."
+                )
+                self.slept.append(delay)
+                self._sleep(delay)
+        raise last
+
     # -- the walk --------------------------------------------------------
 
     def complete(self, **kwargs: Any) -> tuple[Any, ProviderConfig]:
         """Return (response, the tier that produced it) or raise.
 
-        Falls through on quota only. A 401 skips the tier with its own outcome.
-        Anything else -- 400, a schema bug, an internal error -- is raised as
-        itself so it cannot hide behind the next provider's answer.
+        Falls through on two things only: quota (immediately) and a 5xx that is
+        still failing after `retry_attempts` tries. A 401 skips the tier with
+        its own outcome and no retry. Anything else -- 400, a schema bug, an
+        internal error -- is raised as itself so it cannot hide behind the next
+        provider's answer.
         """
         for index in range(self.start_index, len(self.chain)):
             config = self.chain[index]
@@ -1739,8 +2004,9 @@ class ProviderRouter:
                 )
                 continue
 
+            attempts = 1
             try:
-                response = self._call_once(config, kwargs)
+                response, attempts = self._call_with_retries(config, kwargs)
             except ChatError as exc:
                 if isinstance(exc, LLMNotConfigured):
                     self._record(config, "misconfigured", str(exc))
@@ -1749,6 +2015,20 @@ class ProviderRouter:
             except Exception as exc:  # noqa: BLE001 - classified below
                 if is_quota_error(exc):
                     self._record(config, "quota_exhausted", str(exc))
+                    continue
+                if is_transient_server_error(exc):
+                    # Retries are already spent by this point. The tier is
+                    # genuinely unavailable right now -- which is its own thing,
+                    # not exhausted quota and not a rejected key.
+                    self._record(
+                        config,
+                        "upstream_unavailable",
+                        f"HTTP {_status_code_of(exc) or '5xx'} on all "
+                        f"{self.retry_attempts} attempt(s); the provider is "
+                        f"failing or overloaded, which is not a quota or key "
+                        f"problem: {exc}",
+                        attempts=self.retry_attempts,
+                    )
                     continue
                 if is_auth_error(exc):
                     self._record(
@@ -1760,10 +2040,10 @@ class ProviderRouter:
                         f"quota: {exc}",
                     )
                     continue
-                # Not quota, not auth: this is a real error and it surfaces.
+                # Not quota, not transient, not auth: a real error, and it surfaces.
                 raise _classify_upstream(exc, config) from exc
 
-            self._record(config, "answered")
+            self._record(config, "answered", attempts=attempts)
             self.active = config
             self.active_model = self.model_for(config).model
             self.start_index = index
@@ -1779,11 +2059,11 @@ class ProviderRouter:
 
     def exhaustion_message(self) -> str:
         """One explicit error naming every tier and why it did not answer."""
-        reasons = {
-            "quota_exhausted": "out of quota / rate limited",
-            "misconfigured": "MISCONFIGURED - credentials rejected",
-            "skipped_no_key": "skipped - no key configured",
-        }
+        reasons = dict(
+            OUTCOME_REASONS,
+            misconfigured="MISCONFIGURED - credentials rejected",
+            skipped_no_key="skipped - no key configured",
+        )
         lines = []
         seen: set[str] = set()
         for attempt in self.attempts:
@@ -1823,6 +2103,8 @@ class ChatEngine:
         discover_models: Optional[bool] = None,
         max_iterations: int = MAX_TOOL_ITERATIONS,
         max_history_messages: int = MAX_HISTORY_MESSAGES,
+        retry_attempts: int = TRANSIENT_RETRY_ATTEMPTS,
+        sleep: Optional[Callable[[float], None]] = None,
     ):
         self.session = session
         self.history = history
@@ -1848,7 +2130,11 @@ class ChatEngine:
             # catalogue to discover from. Real clients we build ourselves do.
             discover_models = client is None and clients is None
         self.router = ProviderRouter(
-            resolved, clients, discover_models=discover_models
+            resolved,
+            clients,
+            discover_models=discover_models,
+            retry_attempts=retry_attempts,
+            sleep=sleep,
         )
         # The client currently in use. Tracked so callers (and tests) can see
         # exactly which one answered.
@@ -2110,14 +2396,31 @@ class ChatEngine:
         result.provider_label = config.label
         result.model = answered_model
         result.provider_chain = list(self.router.attempts)
-        result.provider_fallback = config.name != PRIMARY_PROVIDER.name
+        # "Primary" means the head of the chain ACTUALLY IN USE, not a module
+        # constant. Those differ whenever a tier is parked or a caller supplies
+        # its own chain, and comparing against the constant would flag the new
+        # first tier as a permanent "fallback" -- turning the one signal that
+        # exists to make downgrades visible into noise the user learns to
+        # ignore. A parked tier must not make normal operation look degraded.
+        primary = self.router.chain[0] if self.router.chain else PRIMARY_PROVIDER
+        result.provider_fallback = config.name != primary.name
 
         # Discovery is its own state. A substituted or un-listable model must
         # never look like exhausted quota, and must never be silent -- the user
         # is entitled to know they are not talking to the documented default.
-        for note in self.router.model_notes:
-            if note not in result.warnings:
-                result.warnings.append(f"MODEL DISCOVERY: {note}")
+        #
+        # Each prefix labels only the kind of event it actually describes, and
+        # the de-dupe compares the FINISHED warning. Comparing the bare note
+        # against a list of prefixed warnings never matched, so a note repeated
+        # across round-trips was emitted once per round-trip.
+        for prefix, notes in (
+            ("MODEL DISCOVERY", self.router.model_notes),
+            ("PROVIDER RETRY", self.router.retry_notes),
+        ):
+            for note in notes:
+                warning = f"{prefix}: {note}"
+                if warning not in result.warnings:
+                    result.warnings.append(warning)
 
         # Misconfigured tiers get their own warning whether or not we fell over
         # -- a wrong key is a thing to fix, not a thing to absorb.
@@ -2129,12 +2432,26 @@ class ChatEngine:
                     f"problem, not exhausted quota -- check the variable named "
                     f"in {ENV_FILE_NAME}. ({attempt.detail})"
                 )
+            elif attempt.outcome == "upstream_unavailable":
+                # Distinct wording on purpose. There is nothing for the user to
+                # fix here: no key to correct, no quota to top up. Saying so
+                # keeps them from going and looking for one.
+                result.warnings.append(
+                    f"PROVIDER UNAVAILABLE: {attempt.label} returned a server "
+                    f"error on all {attempt.attempts} attempt(s) and was "
+                    f"skipped. Nothing is wrong with your key or your quota -- "
+                    f"the provider itself is failing or overloaded, and it may "
+                    f"work again shortly. ({attempt.detail})"
+                )
 
         if not result.provider_fallback:
             return
 
         skipped = [
-            f"{a.label} ({'out of quota / rate limited' if a.outcome == 'quota_exhausted' else 'credentials rejected' if a.outcome == 'misconfigured' else 'no key configured'})"
+            # OUTCOME_REASONS, not an inline if/else chain: the chain used to
+            # end in "no key configured", so a new outcome would have been
+            # reported to the user as a missing key it had nothing to do with.
+            f"{a.label} ({OUTCOME_REASONS.get(a.outcome, a.outcome)})"
             for a in result.provider_chain
             if a.outcome != "answered"
         ]
@@ -2143,7 +2460,7 @@ class ChatEngine:
             # tier's default constant may not be what actually replied, and a
             # banner that names the wrong model is its own silent downgrade.
             f"[Answered by {config.label} using {answered_model}, NOT the primary "
-            f"{PRIMARY_PROVIDER.label}. Unavailable this turn: "
+            f"{primary.label}. Unavailable this turn: "
             f"{'; '.join(skipped) or 'primary provider'}. Different models "
             f"behave differently when asked to break a REQUIRED brief element, "
             f"so weigh this reply accordingly -- the compliance results below "

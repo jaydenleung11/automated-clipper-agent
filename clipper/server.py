@@ -73,9 +73,10 @@ Success response -- 200 (JSON)
           "provider": "qwen",
           "label":    "Qwen / DashScope",
           "model":    "qwen-plus",
-          "outcome":  "answered" | "quota_exhausted" | "misconfigured"
-                     | "skipped_no_key",
-          "detail":   ""
+          "outcome":  "answered" | "quota_exhausted" | "upstream_unavailable"
+                     | "misconfigured" | "skipped_no_key",
+          "detail":   "",
+          "attempts": 1
         }
       ]
     }
@@ -108,9 +109,20 @@ Notes the dashboard must rely on:
   Guardrail behaviour in conversation varies by model; `compliance[]` does
   not, because it is produced by Python either way.
 * `provider_chain[]` is the per-turn attempt log, in chain order. `outcome`
-  is a closed set: `answered`, `quota_exhausted`, `misconfigured`,
-  `skipped_no_key`. `misconfigured` means that tier's key was REJECTED --
-  distinct from spent quota, and worth surfacing as an action item.
+  is a closed set of five, and the four failures are deliberately NOT merged,
+  because each asks something different of the user:
+    - `quota_exhausted`      that tier's free quota or rate limit is spent.
+    - `upstream_unavailable` the provider returned 5xx on every attempt. This
+                             one is nobody's fault and has NO user action --
+                             do not tell them to check a key or a bill. It was
+                             already retried with backoff before the chain
+                             moved on; `attempts` says how many times.
+    - `misconfigured`        that tier's key was REJECTED. Distinct from spent
+                             quota, and worth surfacing as an action item.
+    - `skipped_no_key`       no key set; the tier was skipped without a request.
+* `attempts` is how many HTTP attempts that tier got. It is >1 only when a 5xx
+  was retried. Retries never re-run a tool -- only the model round-trip is
+  repeated, and no tool has executed at that point.
 * `model` is now the model of the tier that actually answered, not a constant.
 
 Error responses
@@ -143,12 +155,14 @@ that only shows `error.message` still learns about it.
                                   brief.md has blocking errors -- run the CLI first
     422  invalid_request          bad campaign_id or bad body fields
     429  upstream_rate_limited    a provider rate limit surfaced directly
-    502  upstream_failure         a provider was unreachable or errored in a way
-                                  that is NOT quota -- deliberately not masked by
-                                  falling through to the next tier
+    502  upstream_failure         a provider errored in a way that is NEITHER
+                                  quota NOR a retryable 5xx (e.g. a 400) --
+                                  deliberately not masked by falling through to
+                                  the next tier
     503  llm_not_configured       no provider key is set at all
-    503  provider_chain_exhausted every tier in the chain was skipped or spent;
-                                  the message names each tier and why
+    503  provider_chain_exhausted no tier answered: each was skipped, spent,
+                                  rejected, or still 5xx-ing after its retries.
+                                  The message names each tier and which it was
 
 Other endpoints
 ---------------
@@ -244,7 +258,14 @@ async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
 
 @app.get("/health")
 def health() -> dict:
-    """Chain status. Reports which tiers have a key -- never any key value."""
+    """Chain status. Reports which tiers have a key -- never any key value.
+
+    `provider` is the head of the ACTIVE chain, so it changes when a tier is
+    parked. `providers` lists only tiers that will actually be tried;
+    `parked_providers` lists the switched-off ones with the reason, because a
+    tier that silently vanished from /health would look like a bug and send
+    someone hunting for a key problem that is not one.
+    """
     return {
         "ok": True,
         "model": CHAT_MODEL,
@@ -254,6 +275,11 @@ def health() -> dict:
         "providers": [
             dict(p.to_dict(), configured=provider_key_present(p))
             for p in PROVIDER_CHAIN
+        ],
+        "parked_providers": [
+            dict(p.to_dict(), configured=provider_key_present(p), enabled=False,
+                 parked_reason=p.parked_reason)
+            for p in llm_client.PARKED_PROVIDERS
         ],
         "configured_providers": configured_providers(),
     }
@@ -317,6 +343,14 @@ async def chat(campaign_id: str, request: Request) -> Any:
     return JSONResponse(status_code=200, content=redact_payload(result.to_dict()))
 
 
+# The Step 3 web UI. Mounted last so it cannot shadow the frozen JSON contract
+# above: every dashboard page lives under /ui, and its only root-level route is
+# GET / redirecting to /ui/campaigns.
+from .dashboard import router as dashboard_router  # noqa: E402
+
+app.include_router(dashboard_router)
+
+
 def main(host: str = HOST, port: int = PORT) -> int:
     import uvicorn  # imported here so importing this module needs no server
 
@@ -332,8 +366,15 @@ def main(host: str = HOST, port: int = PORT) -> int:
         # Names only. No key value is read, printed, or held anywhere here.
         missing = [p.name for p in PROVIDER_CHAIN if p.name not in ready]
         print(f"Provider chain ready: {' -> '.join(ready)}")
+        print(f"  primary (answers first): {PRIMARY_PROVIDER.label} "
+              f"[{PRIMARY_PROVIDER.model}]")
         if missing:
             print(f"  (not configured, will be skipped: {', '.join(missing)})")
+        # Parked tiers are announced, not hidden. Silence here would leave the
+        # operator wondering why a provider they configured is never used.
+        for p in llm_client.PARKED_PROVIDERS:
+            print(f"  (PARKED, will not be tried: {p.label} -- "
+                  f"{llm_client.parked_summary(p)})")
     # Bound to loopback deliberately: there is no auth layer in Step 2.
     uvicorn.run(app, host=host, port=port)
     return 0

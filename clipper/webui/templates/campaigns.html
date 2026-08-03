@@ -1,0 +1,20 @@
+<section class="page-head">
+  <h1>Campaigns</h1>
+  <p class="hint">
+    Read from <code>${campaigns_dir}</code>. A campaign is a folder with a
+    <code>brief.md</code> and the source footage you supplied yourself.
+    Compliance counts come from the deterministic Python check, re-run whenever a
+    brief, clip or edit-state file changes.
+    <a href="/ui/campaigns?refresh=1">Re-check now</a>.
+  </p>
+</section>
+${cards}
+<section class="card legend-card">
+  <h2>How to read these</h2>
+  <ul>
+    <li><span class="pill st-fail">violating</span> the file verifiably breaks a REQUIRED brief element.</li>
+    <li><span class="pill st-manual">manual to confirm</span> not a pass. The file cannot answer it; you have to.</li>
+    <li><span class="pill st-unknown">unverified</span> the check could not run. Unknown, never a pass.</li>
+    <li><span class="pill st-pass">no verified violations</span> nothing measurable is broken. Manual items may still be outstanding.</li>
+  </ul>
+</section>

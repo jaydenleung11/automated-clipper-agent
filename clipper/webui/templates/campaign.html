@@ -1,0 +1,27 @@
+<div class="with-sidebar">
+<div class="column">
+
+  <section class="page-head">
+    <h1>${name}</h1>
+    <p class="mono">${campaign_id} &middot; ${campaign_dir}</p>
+    <p class="hint">Target platform(s): ${platforms}</p>
+  </section>
+
+  <section class="card">
+    <h2>REQUIRED brief elements</h2>
+    <table class="kv">${required_rows}</table>
+    <p class="hint">Enforced by deterministic Python on every edit, never by the model's word.</p>
+  </section>
+
+  <section>
+    <h2>Clips</h2>
+    ${clips}
+  </section>
+
+  ${issues}
+  ${notes}
+  ${checklist}
+
+</div>
+${sidebar}
+</div>

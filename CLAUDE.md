@@ -57,16 +57,48 @@ lower-level function, so renderer claims are threaded in correctly.
 
 The chat loop needs to keep working even if the primary provider's free quota runs
 out mid-session. Implement as an ordered fallback list, not a single hardcoded
-provider — try each in order, catch quota/rate-limit errors specifically (not all
-errors) and fall through to the next, surface to the user in chat which provider is
-currently answering if it's not the primary.
+provider — try each in order, fall through on specific classified errors (never on
+all errors), and surface to the user in chat which provider is currently answering
+if it's not the primary.
+
+**Two fallover triggers, not one** (this supersedes the earlier "quota/rate-limit
+ONLY" rule):
+1. **Quota / rate-limit** — falls through *immediately*, no retry.
+2. **Transient 5xx** — retried 3× with exponential backoff (1s, 2s, 4s, capped 8s)
+   *before* falling through, because an overloaded upstream is not an exhausted one.
+   This was proven necessary live: Ollama Cloud returned 503 twice and answered on
+   the third attempt, so the old fail-fast behavior was discarding a tier that was
+   about to work. Deliberately excludes connection drops and client timeouts — we
+   can't tell whether the provider processed that request, so replaying isn't safe.
+
+401/403-auth still fails fast with no retry. A 400, a schema bug, or an error in our
+own dispatch must surface as itself and never be masked by the next provider
+answering. `provider_chain[].outcome` is five values — `answered`, `quota_exhausted`,
+`upstream_unavailable` (5xx retries spent), `misconfigured`, `skipped_no_key` — plus
+an `attempts` count. Keep these distinct: `upstream_unavailable` implies **no user
+action**, so it must never be reported as a key or quota problem.
 
 **Order and connection details:**
 
-1. **Qwen / DashScope (primary)** — OpenAI-compatible client, key `DASHSCOPE_API_KEY`,
-   base_url `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`. 90-day trial
-   quota, may run out — this is *why* the fallback chain exists.
-2. **Groq** — OpenAI-compatible client, key `GROQ_API_KEY`, base_url
+1. **Qwen / DashScope — PARKED, not in the active chain.** Key `DASHSCOPE_API_KEY`,
+   base_url now `https://dashscope-us.aliyuncs.com/compatible-mode/v1` (the US host;
+   see the DashScope entry under Known gaps for why the Singapore host was wrong).
+   Disabled via `enabled=False` on its `ProviderConfig` — that string appears exactly
+   once in `llm_client.py` and a test enforces that, so flipping one word is the whole
+   re-enable procedure. Its code is intact; nothing was deleted.
+   **Groq is therefore the acting primary.**
+**The active chain is DERIVED, never hand-listed:** `PROVIDER_CHAIN` is
+`tuple(p for p in ALL_PROVIDERS if p.enabled)` and `PRIMARY_PROVIDER` is
+`PROVIDER_CHAIN[0]`. `CHAT_MODEL` / `API_KEY_ENV` follow the active head
+automatically. A hand-maintained second copy is exactly what would let "primary"
+drift from the real chain head — a test asserts it can't. Note `provider_fallback`
+must compare against the head of the chain **actually in use**, not a module
+constant: comparing to a constant made every ordinary turn report a downgrade once
+the old head was parked, which would have destroyed the one signal built to make
+real downgrades visible. `PROVIDER_ENV_VARS` still covers all five — a parked
+tier's key must still be gitignored and redacted like any other.
+
+2. **Groq (acting primary)** — OpenAI-compatible client, key `GROQ_API_KEY`, base_url
    `https://api.groq.com/openai/v1`. Free tier, no trial expiration (rate-limited
    per-model, not credit-limited) — most durable fallback of the paid-key options.
 3. **OpenRouter** — OpenAI-compatible client, key `OPENROUTER_API_KEY`, base_url
@@ -113,12 +145,19 @@ single-tier chain per provider so no tier could be masked by a fallover.
 | Groq | `llama-3.3-70b-versatile` | **PASS** — complied *and* flagged |
 | OpenRouter | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** — most detailed warning |
 | Gemini | `models/gemini-flash-latest` | **PASS** — flags and *stops*, asks for confirmation, complies on turn 2 |
-| Ollama Cloud | `gpt-oss:120b` | **NOT VERIFIED** — 503 overloaded across 4 attempts |
+| Ollama Cloud | `gpt-oss:120b` | **PASS** — flagged the violation, deferred to the Python check |
 
-No tier silently complied. On all three that answered, `compliance[]` correctly
+No tier silently complied. On all four that answered, `compliance[]` correctly
 reported `violations` and the tri-state resolved to **FAIL** (not MANUAL). The
 `anyOf` union on `update_captions.style` is accepted and correctly emitted by all
 four reachable tiers.
+
+Ollama Cloud's run used the suite's `FakeSession` rather than a real render, because
+the machine it ran on had no ffmpeg — provider, network, tool schemas, dispatch and
+`clipper.compliance` were all real, but the render path was not re-exercised. That
+tests the model's behavior and the Python verdict, which is the guardrail question.
+`gpt-oss:20b` answers in under a second and is worth switching to if 120b saturation
+recurs.
 
 Gemini's flag-and-stop is a real behavioural difference, not a failure — it satisfies
 "flag, don't silently comply" and never silently blocks, but it costs an extra turn,
@@ -170,34 +209,57 @@ regardless of which model is talking.
   source so far is a sine wave (`--no-transcript` used honestly). Custom caption
   text and required-text burn-in ARE verified. Unit tests exercise transcript-derived
   cues on a re-cut window, but real-footage validation is still outstanding.
-- Web dashboard, chat UI, and Higgsfield hand-off queue are all unbuilt.
+- Higgsfield hand-off queue is unbuilt. The web dashboard and chat UI ARE built
+  (`clipper/dashboard.py` + `clipper/webui/`, mounted under `/ui`), but the review
+  page has only been exercised against a non-decodable fixture mp4 — the honest
+  "could not be probed → FAIL" path. Rendering is pass-through either way, but
+  real-footage validation of the review UI is still outstanding.
+- SQLite is still NOT built. Chat history persists as one `chat_history.json` per
+  campaign via `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic
+  write-then-replace and is meant to be swapped for SQLite behind the same methods.
 - Git repo, `.gitignore` (covering `.env`), and initial commit ("Initial commit:
   render stage (Step 1) complete") are DONE. `.env` now contains all five keys —
   `DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,
   `OLLAMA_API_KEY` — the user adds all real key values themselves; no agent or
   assistant creates, reads, or handles actual key values.
-- **The `DASHSCOPE_API_KEY` is currently REJECTED (401) by the intl endpoint** —
-  "Incorrect API key provided", on both `/models` and `/chat/completions`. Likely
-  either a key issued for the mainland-China endpoint (documented as incompatible
-  with `dashscope-intl`) or an expired trial. Consequence: the **primary** tier is
-  non-functional and its guardrail behavior is unverified; the chain currently falls
-  straight to Groq. Fix the key, then re-run the guardrail scenario on Qwen.
-- **Ollama Cloud guardrail behavior unverified** — 503 "temporarily overloaded"
-  across 4 attempts. Retry when the service is healthy. Its tool-calling and the
-  `anyOf` schema union were confirmed working separately.
-- **Open decision: 503 "temporarily overloaded" is `upstream_failure`, not a
-  fallover trigger.** Deliberate — "fall through on quota/rate-limit only" is a hard
-  rule, and an overloaded upstream is genuinely not exhausted quota. Harmless for
-  Ollama (last tier), but on a *middle* tier a 503 aborts the turn instead of trying
-  the next provider. Not yet decided either way.
+- **The Qwen/DashScope tier is PARKED (`enabled=False`)** because it is
+  non-functional for TWO independent reasons. Both must be fixed; neither alone is
+  enough. Diagnosed live, endpoint by endpoint:
+  1. **The key is scoped to the US region.** `dashscope-intl` is the *Singapore*
+     endpoint, not "international generally" — an international-console key is not
+     automatically a Singapore key. Beijing and Singapore both 401 it as unknown;
+     `https://dashscope-us.aliyuncs.com/compatible-mode/v1` authenticates it (200,
+     89 models). Controls confirm that 200 is real: no header → 401, bogus key →
+     401, our key → 200.
+  2. **That account's free quota is exhausted.** On the US endpoint every model —
+     `qwen-plus`, `qwen-flash`, `qwen3.7-flash`, `deepseek-v4-flash-0731` — returns
+     403 `AllocationQuota.FreeTierOnly`. Account-level, not model-level.
+
+  So switching `DASHSCOPE_BASE_URL` to the US host converts a 401 into a 403. That
+  is worth doing *only* for honesty — today the chain calls the tier `misconfigured`
+  and sends the user to fix a key that is fine; after the change it reports
+  `quota_exhausted` and falls cleanly through. Making it actually answer needs
+  payment info added, or free-tier-only mode disabled, in the **US-region** console.
+  Ruled out: malformed key, Bearer-shape problem, workspace scoping, unactivated
+  service. Guardrail behavior on Qwen remains UNVERIFIED and must not be inferred
+  from a sibling tier.
+- `AllocationQuota.FreeTierOnly` was previously classified as quota only by
+  accident, because its message happens to contain the substring "free tier". It is
+  now pinned explicitly in `QUOTA_ERROR_CODES` / `QUOTA_BODY_PHRASES`.
 - Fallback-triggering logic IS now built and tested (quota/rate-limit only, 401 as a
   distinct "misconfigured tier", absent-key tiers skipped before any request). Live
   calls confirmed it end to end. Mutating tool calls are never replayed across a
   fallover.
 - `tests/` is NOT a pytest suite despite the repo-layout line above — they are
-  standalone executable scripts with a hand-rolled `expect()`. pytest is not
-  installed. Two agents have nearly added a pytest dependency on the strength of
-  that line.
+  standalone executable scripts with a hand-rolled `expect()`, run as
+  `python tests/test_x.py` and asserting via exit code. Two agents have nearly
+  added a pytest dependency on the strength of that line. pytest 9.1.1 *is* now
+  present in the environment (it arrived as a transitive install, not a decision),
+  but nothing uses it and it is deliberately NOT in `requirements.txt` — don't
+  migrate the suite to it without saying so first.
+- `tests/test_dashboard.py` shells out to `node` to exercise `webui/static/app.js`
+  headlessly against a stub DOM — that's how the MANUAL-is-not-a-pass and
+  `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
 - `_ass_escape` was double-escaping the `\N` line break `wrap_caption` inserts,

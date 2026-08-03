@@ -1,0 +1,173 @@
+/* Clipper Agent dashboard.
+   Status colours carry meaning and must not drift: FAIL is red, MANUAL is amber
+   and deliberately NOT green, unknown is grey. MANUAL is never styled as success. */
+
+:root {
+  --bg: #14161a;
+  --panel: #1c1f25;
+  --panel-2: #23272f;
+  --line: #333941;
+  --text: #e6e8ec;
+  --muted: #9aa3af;
+  --accent: #6ea8fe;
+  --pass: #2f8f4e;
+  --fail: #c03a2b;
+  --manual: #b5860b;
+  --unknown: #5a626e;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.55 system-ui, "Segoe UI", Roboto, sans-serif;
+}
+
+a { color: var(--accent); }
+code, .mono, pre { font-family: ui-monospace, Consolas, "Courier New", monospace; }
+.mono { font-size: 13px; color: var(--muted); word-break: break-all; }
+.hint { color: var(--muted); font-size: 13px; }
+.empty { color: var(--muted); font-style: italic; }
+
+.topbar {
+  display: flex; align-items: center; gap: 20px;
+  padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 5;
+}
+.brand { font-weight: 700; text-decoration: none; color: var(--text); }
+.nav a { margin-right: 14px; text-decoration: none; }
+.nav a.active { text-decoration: underline; }
+.topbar .boundary { margin-left: auto; color: var(--muted); font-size: 12px; }
+
+.banners { padding: 0 20px; }
+.banner {
+  margin: 12px 0; padding: 10px 12px; border-radius: 6px;
+  border-left: 4px solid var(--unknown); background: var(--panel-2); font-size: 14px;
+}
+.banner-warn { border-left-color: var(--manual); }
+.banner-danger { border-left-color: var(--fail); }
+.banner-info { border-left-color: var(--accent); }
+
+.main { max-width: 900px; margin: 0 auto; padding: 20px; }
+.main.wide { max-width: 1400px; }
+
+.page-head h1 { margin: 12px 0 4px; font-size: 24px; }
+
+.card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px; margin: 16px 0;
+}
+.card h2 { margin-top: 0; font-size: 17px; }
+.card h3 { margin-top: 0; font-size: 15px; }
+.error-card { border-color: var(--fail); }
+
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.campaign-card.not-ready { border-color: var(--unknown); }
+.problem { color: var(--muted); }
+
+.with-sidebar { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 20px; align-items: start; }
+@media (max-width: 1100px) { .with-sidebar { grid-template-columns: 1fr; } }
+.column { min-width: 0; }
+
+.pill {
+  display: inline-block; padding: 2px 9px; margin: 0 6px 4px 0; border-radius: 999px;
+  font-size: 12px; font-weight: 700; letter-spacing: .02em;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+}
+.st-pass { background: var(--pass); border-color: var(--pass); color: #fff; }
+.st-fail { background: var(--fail); border-color: var(--fail); color: #fff; }
+/* MANUAL: amber, never green. It is an outstanding item, not a pass. */
+.st-manual { background: var(--manual); border-color: var(--manual); color: #17140a; }
+.st-unknown { background: var(--unknown); border-color: var(--unknown); color: #fff; }
+.es-clean { background: var(--pass); border-color: var(--pass); color: #fff; }
+.es-violations { background: var(--fail); border-color: var(--fail); color: #fff; }
+.es-unverified { background: var(--unknown); border-color: var(--unknown); color: #fff; }
+.mark-approved { background: #274b63; border-color: #274b63; color: #fff; }
+.mark-rejected { background: #4b2732; border-color: #4b2732; color: #fff; }
+
+.btn {
+  display: inline-block; padding: 6px 12px; border-radius: 6px; text-decoration: none;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+}
+button {
+  padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--accent); color: #10131a; font-weight: 700; cursor: pointer;
+}
+button:disabled { opacity: .55; cursor: progress; }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.kv th { width: 210px; color: var(--muted); font-weight: 600; }
+.report-table th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
+.report-table td.element { font-weight: 600; width: 220px; }
+.report-table td.detail { color: var(--text); }
+.report .action { color: var(--manual); font-size: 13px; margin-top: 4px; }
+.report .legend { color: var(--manual); font-size: 13px; margin: 10px 0 0; }
+.report .verdict .summary { color: var(--muted); font-size: 13px; }
+.report-unverified { border: 1px solid var(--unknown); border-radius: 6px; padding: 10px; }
+.report-unverified .unverified { color: #ffd479; margin: 0; font-weight: 600; }
+
+.violations { color: #ff9c8f; font-size: 13px; }
+.issues li { margin-bottom: 8px; }
+.issue-error strong { color: #ff9c8f; }
+.issue-warning strong { color: #ffd479; }
+
+pre.cmd, pre.problem {
+  background: var(--panel-2); padding: 10px; border-radius: 6px; overflow-x: auto;
+  white-space: pre-wrap; font-size: 13px;
+}
+
+video { width: 100%; max-height: 62vh; background: #000; border-radius: 6px; }
+
+.checklist ul { list-style: none; padding: 0; }
+.checklist li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.checklist label { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.checklist .note { color: var(--muted); }
+
+.intake label { display: block; margin: 12px 0; }
+.intake input[type=text], .intake input:not([type]), .intake textarea {
+  width: 100%; margin-top: 5px; padding: 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  font: inherit;
+}
+.intake em { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+.intake .req { color: #ff9c8f; font-size: 12px; }
+.intake h2 { margin-top: 22px; border-top: 1px solid var(--line); padding-top: 14px; }
+
+.marks .mark-options { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; }
+.marks input[type=text] {
+  width: 100%; padding: 8px; margin-bottom: 10px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit;
+}
+
+/* --- chat sidebar --- */
+.sidebar {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 16px; position: sticky; top: 68px; max-height: calc(100vh - 90px);
+  display: flex; flex-direction: column;
+}
+.sidebar h2 { margin-top: 0; font-size: 17px; }
+.turns { overflow-y: auto; flex: 1; min-height: 120px; margin: 10px 0; }
+.turn { border-top: 1px solid var(--line); padding: 10px 0; }
+.turn .you { color: var(--accent); font-weight: 600; }
+.turn .prose { white-space: pre-wrap; }
+.turn .disclaimer { color: var(--muted); font-size: 12px; margin: 2px 0 6px; }
+.turn .toolcall { font-size: 13px; margin: 4px 0; }
+.turn .toolcall.bad { color: #ff9c8f; }
+.entry { border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 8px 0; }
+.entry.after-tool-failed { border-color: var(--fail); }
+.chat-form textarea {
+  width: 100%; padding: 8px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text); font: inherit; resize: vertical;
+}
+.chat-form .reset { display: block; color: var(--muted); font-size: 12px; margin: 6px 0; }
+.chat-form button { width: 100%; }
+.sidebar .boundary { margin-bottom: 0; }
+.provider-banner:empty { display: none; }
+
+.footer {
+  max-width: 1400px; margin: 30px auto; padding: 16px 20px;
+  border-top: 1px solid var(--line); color: var(--muted); font-size: 13px;
+}
