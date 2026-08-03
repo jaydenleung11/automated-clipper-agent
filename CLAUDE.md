@@ -54,13 +54,20 @@ lower-level function, so renderer claims are threaded in correctly.
    CLI subcommands, `config/higgsfield.yaml`, and `tests/test_polish.py`. It is
    opt-in by construction: `run` never invokes it, you have to call the
    subcommand.
-   **Billing reality as of 2026-08-03: the account is on the FREE plan with 10
-   credits — there is NO active trial and no days remaining.** An earlier version
-   of this doc claimed a live 14-day trial; that was stale, and the `balance` tool
-   disproved it. 10 credits will not cover meaningful generation, so treat this
-   step as unavailable until the plan changes. Always call `balance` first —
-   `config/higgsfield.yaml` is only an advisory local record — and never auto-call
-   Higgsfield without telling the user cost/status.
+   **PARKED — blocked on account credits, not on code.** Verified via the
+   `balance` tool on 2026-08-03: `{"credits": 10, "subscription_plan_type":
+   "free"}`. Free plan, 10 credits, **no trial window and no expiry date**.
+   Earlier revisions of this doc asserted an active free trial with days
+   remaining; that was never re-checked and was wrong. Do not reintroduce any
+   trial claim — if you need plan state, call `balance`, which is the only
+   authority. `config/higgsfield.yaml` is an advisory local record and now reads
+   `plan: free`, which is its **final correct state**, not a placeholder: on a
+   free plan calls FAIL once credits run out rather than incurring a charge, so
+   it deliberately emits neither a billing warning nor an expiry warning.
+   10 credits will not cover meaningful generation. **Do no further Higgsfield
+   work until the user says the plan changed.** Nothing here is to be deleted —
+   it costs nothing to leave in place and is opt-in by construction. Never
+   auto-call Higgsfield without telling the user cost/status.
 
 ## LLM provider fallback chain (`llm_client.py`)
 
@@ -289,12 +296,23 @@ verdict as a pass.
   `tests/test_render.py` with an **absolute** 32-char bound measured off rendered
   frames — deliberately not derived from `OVERFLOW_TOLERANCE`, because the first
   version of that test computed its bound from the constant under test and was
-  therefore vacuous. Mutation-tested: disabling the clamp produces 3 failures.
+  therefore vacuous. Mutation-tested against **both** failure modes: disabling the
+  clamp fails 3 assertions (worst line 220 chars), and restoring the original
+  unbounded cram fails 2 (worst line 391 chars). The clamp is applied on all three
+  line-producing return paths — the fourth returns `""` for empty input and has no
+  line to clamp.
   **Caveat, do not overstate this:** the speech was TTS, which is cleaner than
   human speech — no accents, overlap, or background noise. Validation against a
   real recorded clip is still worth doing. ASR is also imperfect on TTS: whisper
   heard "hook" as "look" twice, and that error propagates into both the burned
   captions and the suggested post caption. Expected, not a bug, but worth knowing.
+- **A real, inspectable test fixture lives at `campaigns/realspeech/`** (~5.8MB,
+  gitignored by the `campaigns/*` rule, so it is on disk but never committed).
+  It holds the TTS source, the rendered clip and its compliance report. View it
+  with `python -m clipper.server` → `/ui/campaigns`. Recreate it by generating
+  speech via Windows SAPI, muxing to a video with hard cuts, and copying
+  `campaigns/_example_filled_brief/brief.md` with the source filename and
+  required on-screen text swapped.
 - Real-footage validation of the review UI used a decodable clip for the first
   time (previously only the non-decodable "could not be probed → FAIL" path).
   Both paths are now exercised.
