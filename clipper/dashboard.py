@@ -790,6 +790,142 @@ def _clip_card_html(campaign_id: str, clip: ClipView) -> str:
 _SIGNAL_ORDER = ("audio_energy", "speech", "scene_density", "hook_bonus", "penalty")
 
 
+# What each signal actually is, read off clipper/candidates.py rather than
+# inferred from the name. Where the implementation is thinner than the name
+# suggests, `caveat` says so -- presenting a keyword regex as "understands
+# speech" would be the kind of overclaim this tool exists to avoid.
+#
+# Final score is `base + hook_bonus - penalty`, where
+# `base = mean(audio_energy, speech, scene_density) + 0.15`. A flat weighted
+# sum -- no stages, no elimination.
+SIGNAL_DOCS: dict[str, dict[str, str]] = {
+    "audio_energy": {
+        "driven_by": "Loudness. Per-100ms peak RMS from the audio track, "
+                     "forward-filled, then scaled 0-1 against this file's own "
+                     "5th-95th percentiles, averaged over the candidate window "
+                     "and multiplied by the style's audio weight.",
+        "range": "0 to 1 before weighting, so typically 0-1 but higher if the "
+                 "style profile weights audio above 1.0. Exactly 0 when the "
+                 "source has no audio track.",
+        "high_means": "This window is louder than most of the rest of this "
+                      "same file -- reactions, emphasis, music swells.",
+        "caveat": "Relative, not absolute. Normalisation is per-source-file, so "
+                  "the same number from two different sources does not mean the "
+                  "same loudness, and a uniformly loud file still produces a "
+                  "full 0-1 spread.",
+    },
+    "speech": {
+        "driven_by": "The transcript WORDS in the window, scored by "
+                     "score_transcript_text(). Starts at 0.3, then: +0.15 for "
+                     "4-18 words, +0.15 ending in '?', +0.12 ending in '!', "
+                     "+0.18 for laughter, up to +0.20 for emphasis words "
+                     "(never/always/nobody/secret/biggest/stop/must...), +0.08 "
+                     "for a number; minus up to 0.22 for filler (um, uh, you "
+                     "know, I mean, sort of, like). Clamped to 0-1, then "
+                     "multiplied by the style's speech weight.",
+        "range": "0 to 1 before weighting. A window with no transcript scores 0.",
+        "high_means": "The words look quotable -- short, punchy, emphatic, "
+                      "ending on a question or exclamation, low on filler.",
+        "caveat": "A keyword-and-punctuation heuristic, not comprehension. Its "
+                  "own docstring calls it \"Heuristic 'is this a quotable "
+                  "moment' score in roughly 0..1\". It reads the transcript "
+                  "text only -- it cannot hear delivery, tone or timing, and it "
+                  "does not know whether the sentence is actually interesting. "
+                  "It is 0 whenever transcription was skipped or failed, which "
+                  "is not the same as 'nobody spoke'.",
+    },
+    "scene_density": {
+        "driven_by": "Shot changes. Every detected cut adds 1 to a +/-2.5s "
+                     "window around it (so, cuts per 5 seconds), scaled 0-1 "
+                     "across the file, averaged over the candidate window and "
+                     "multiplied by the style's scene weight.",
+        "range": "0 to 1 before weighting. Exactly 0 when no scene cuts were "
+                 "detected at all.",
+        "high_means": "Visually busy -- lots of cutting, so it already looks "
+                      "like fast-paced short-form rather than a static talking "
+                      "head.",
+        "caveat": "Counts cuts, nothing else. A rapidly cut but dull sequence "
+                  "scores as high as a rapidly cut compelling one, and a single "
+                  "unbroken take of something remarkable scores 0.",
+    },
+    "hook_bonus": {
+        "driven_by": "The same three signals above, re-measured over ONLY the "
+                     "first 3 seconds of the window, averaged, then multiplied "
+                     "by 0.35 and the style's hook weight.",
+        "range": "0 to about 0.35 x hook_weight. With the default weight that "
+                 "is roughly 0-0.35; a style asking for a strong hook raises "
+                 "the ceiling proportionally.",
+        "high_means": "The clip's opening is as lively as its body -- it does "
+                      "not take several seconds to get going.",
+        "caveat": "Despite the name, nothing here detects a 'hook'. It is not a "
+                  "fourth independent signal: it is audio_energy, speech and "
+                  "scene_density measured again on the first 3 seconds. A "
+                  "window can score well simply by opening loud, and the number "
+                  "is therefore correlated with the three columns beside it "
+                  "rather than adding new evidence.",
+    },
+    "penalty": {
+        "driven_by": "Structural problems, added up: +0.18 x the sentence-"
+                     "boundary weight if the window starts mid-sentence, +0.22 "
+                     "if it ends mid-sentence (ending badly is punished harder "
+                     "than starting badly), plus 0.10 x how far the duration "
+                     "drifts from the style's target, as a fraction of the "
+                     "allowed duration range.",
+        "range": "0 upward; in practice under about 0.5. 0 means the window "
+                 "starts and ends on sentence boundaries at the target length.",
+        "high_means": "Something is structurally wrong with where this window "
+                      "starts, where it ends, or how long it is.",
+        "caveat": "LOWER IS BETTER -- this is the one column where a big number "
+                  "is bad. It is SUBTRACTED from the score, unlike every other "
+                  "column here. Mid-sentence detection depends on the "
+                  "transcript, so with no transcript only the duration-drift "
+                  "part can ever fire.",
+    },
+}
+
+
+def signal_glossary_html(columns: list[str]) -> str:
+    """The 'what does this mean' block. Same content everywhere it appears."""
+    known = [c for c in columns if c in SIGNAL_DOCS]
+    unknown = [c for c in columns if c not in SIGNAL_DOCS]
+    if not known and not unknown:
+        return ""
+
+    items = []
+    for key in known:
+        doc = SIGNAL_DOCS[key]
+        items.append(
+            f'<details class="sig-doc"><summary><code>{esc(key)}</code> '
+            f'<span class="sig-gloss">{esc(doc["high_means"])}</span></summary>'
+            f'<dl><dt>What produces the number</dt><dd>{esc(doc["driven_by"])}</dd>'
+            f"<dt>Range</dt><dd>{esc(doc['range'])}</dd>"
+            f"<dt>A high value suggests</dt><dd>{esc(doc['high_means'])}</dd>"
+            f'<dt class="caveat-dt">Read with care</dt>'
+            f'<dd class="caveat">{esc(doc["caveat"])}</dd></dl></details>'
+        )
+    for key in unknown:
+        items.append(
+            f'<details class="sig-doc"><summary><code>{esc(key)}</code> '
+            '<span class="sig-gloss">undocumented</span></summary>'
+            "<p>This signal is present in <code>candidates.json</code> but has no "
+            "entry in <code>SIGNAL_DOCS</code>. Rather than guess at what it "
+            "measures, this page says nothing about it &mdash; read "
+            "<code>clipper/candidates.py</code>.</p></details>"
+        )
+
+    return (
+        '<section class="card sig-glossary"><h2>What do these numbers mean?</h2>'
+        "<p>Read from <code>clipper/candidates.py</code>, not paraphrased. "
+        "The final score is "
+        "<code>base + hook_bonus &minus; penalty</code>, where <code>base</code> "
+        "is the mean of the three signal columns plus a 0.15 baseline. "
+        "Values shown in the table are already multiplied by the style "
+        "profile's weights, so they are not raw measurements.</p>"
+        + "".join(items)
+        + "</section>"
+    )
+
+
 def signal_columns(clips: "list[ClipView]") -> list[str]:
     seen: set[str] = set()
     for clip in clips:
@@ -1178,6 +1314,7 @@ def compare_page(campaign_id: str) -> HTMLResponse:
         campaign_id=esc(view.campaign_id),
         table=compare_table_html(view.campaign_id, view.clips),
         count=str(len(view.clips)),
+        glossary=signal_glossary_html(signal_columns(view.clips)),
     )
     return page(
         f"Compare candidates - {view.name}", body, banners=_env_banners(),
@@ -1367,6 +1504,13 @@ def clip_page(campaign_id: str, clip_id: str) -> HTMLResponse:
         state_rows=state_rows,
         history_rows=history_rows,
         provenance_rows=provenance_rows,
+        # Same glossary as the comparison view, from the same source of truth.
+        # Scoped to the signals THIS clip actually reports.
+        glossary=signal_glossary_html(signal_columns([clip])),
+        compare_link=(
+            f'<a class="btn btn-small" href="/ui/campaigns/{esc(campaign_id)}'
+            '/compare">Compare all candidates</a>'
+        ),
         quality=quality,
         transcript=transcript,
         marks=marks_html,

@@ -190,3 +190,13 @@ table.compare td.clip a { font-weight: 600; }
 table.compare td.clip .window { display: block; color: var(--muted); font-size: 12px; }
 table.compare td.why { max-width: 320px; color: var(--muted); }
 table.compare td.status .pill { margin: 0 4px 4px 0; }
+
+/* --- signal glossary (identical on the compare + detail pages) ----------- */
+.sig-glossary .sig-doc { border-top: 1px solid var(--line); padding: 8px 0; }
+.sig-glossary .sig-doc summary { cursor: pointer; }
+.sig-glossary .sig-doc summary code { font-weight: 700; }
+.sig-glossary .sig-gloss { color: var(--muted); margin-left: 8px; font-size: 13px; }
+.sig-glossary dl { margin: 10px 0 4px 18px; font-size: 14px; }
+.sig-glossary dt { color: var(--muted); font-weight: 600; margin-top: 8px; }
+.sig-glossary dd { margin: 2px 0 0 0; }
+.sig-glossary dd.caveat { color: var(--warn, #b45309); }

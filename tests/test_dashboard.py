@@ -1107,6 +1107,72 @@ if client is not None:
     expect(r.status_code in (404, 422),
            f"the compare route validates campaign_id like every other ({r.status_code})")
 
+print("\n=== signal documentation (Phase 2) ===")
+
+_SRC = (Path(__file__).resolve().parents[1] / "clipper" / "candidates.py").read_text(
+    encoding="utf-8"
+)
+
+# The docs are only worth anything if they describe THIS code. These assert the
+# specific constants quoted in SIGNAL_DOCS still exist in candidates.py, so the
+# glossary cannot quietly drift into describing a scorer we no longer ship.
+expect("_HOOK_WINDOW_S = 3.0" in _SRC,
+       "hook window is still 3.0s, as the hook_bonus doc claims")
+expect("0.35 * profile.hook_weight * hook" in _SRC,
+       "hook_bonus is still 0.35 x hook_weight x hook")
+expect("score = base + hook_bonus - penalty" in _SRC,
+       "the score is still base + hook_bonus - penalty (penalty SUBTRACTED)")
+expect("_BASELINE_INTEREST = 0.15" in _SRC, "the 0.15 baseline is still there")
+expect("penalty += 0.18" in _SRC and "penalty += 0.22" in _SRC,
+       "sentence-split penalties are still 0.18 (start) and 0.22 (end)")
+
+_docs = dashboard.SIGNAL_DOCS
+for _key in ("audio_energy", "speech", "scene_density", "hook_bonus", "penalty"):
+    expect(_key in _docs, f"{_key} is documented")
+    for _field in ("driven_by", "range", "high_means", "caveat"):
+        expect(_docs[_key].get(_field), f"{_key} documents its {_field}")
+
+# The honesty requirements: where the implementation is thinner than the name,
+# the docs have to say so rather than dress it up.
+expect("not a fourth independent signal" in _docs["hook_bonus"]["caveat"],
+       "hook_bonus admits it re-measures the other three, rather than being new")
+expect("nothing here detects a 'hook'" in _docs["hook_bonus"]["caveat"],
+       "hook_bonus admits it does not actually detect a hook")
+expect("Heuristic" in _docs["speech"]["caveat"],
+       "speech quotes its own docstring calling itself a heuristic")
+expect("not comprehension" in _docs["speech"]["caveat"],
+       "speech admits it is keyword matching, not understanding")
+expect("LOWER IS BETTER" in _docs["penalty"]["caveat"],
+       "penalty flags that it inverts the direction of every other column")
+expect("SUBTRACTED" in _docs["penalty"]["caveat"],
+       "penalty says explicitly that it is subtracted")
+
+# Same glossary in BOTH views -- not documented in one place and not the other.
+_gloss_compare = dashboard.signal_glossary_html(["speech", "hook_bonus", "penalty"])
+expect("hook_bonus" in _gloss_compare and "LOWER IS BETTER" in _gloss_compare,
+       "the glossary renders the documented signals")
+
+# An undocumented signal is declared undocumented, never guessed at.
+_gloss_unknown = dashboard.signal_glossary_html(["energy"])
+expect("undocumented" in _gloss_unknown,
+       "a signal with no SIGNAL_DOCS entry is labelled undocumented")
+expect("candidates.py" in _gloss_unknown,
+       "...and points at the source rather than inventing a description")
+
+if client is not None:
+    _compare_html = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/compare").text
+    _detail_html = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01").text
+    for _name, _html in (("compare view", _compare_html), ("detail page", _detail_html)):
+        expect("What do these numbers mean" in _html,
+               f"the {_name} carries the signal glossary")
+    # candidate_01's fixture reports {"speech", "energy"}: one documented, one
+    # not. Both pages must handle that identically.
+    for _name, _html in (("compare view", _compare_html), ("detail page", _detail_html)):
+        expect("Heuristic" in _html,
+               f"the {_name} shows the documented caveat for 'speech'")
+        expect("undocumented" in _html,
+               f"the {_name} admits 'energy' is undocumented rather than guessing")
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")
