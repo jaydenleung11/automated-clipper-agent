@@ -1,0 +1,22 @@
+<section class="card">
+  <h1>Compare candidates</h1>
+  <p class="sub"><a href="/ui/campaigns/${campaign_id}">${name}</a> &middot;
+    ${count} candidate(s), ranked by score.</p>
+
+  <p class="note">
+    This is a <strong>ranked comparison</strong>, not a decision tree. The picker
+    scores every candidate window with a flat weighted sum of the signals below
+    and sorts by the total. Candidates are <em>not</em> eliminated in stages, so
+    there is no branching path to show &mdash; a higher-ranked clip did not
+    &ldquo;knock out&rdquo; a lower one, it just totalled more.
+  </p>
+
+  <p class="note">
+    Compliance badges are the same deterministic Python verdicts used everywhere
+    else in this tool, not a separate judgement made for this page.
+    <strong>MANUAL is not a pass.</strong> Open a candidate to see its full
+    report, preview and edit state.
+  </p>
+
+  ${table}
+</section>

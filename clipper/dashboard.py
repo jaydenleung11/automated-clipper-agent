@@ -780,6 +780,90 @@ def _clip_card_html(campaign_id: str, clip: ClipView) -> str:
 
 
 # --------------------------------------------------------------------------
+# Candidate comparison
+# --------------------------------------------------------------------------
+
+# Preferred left-to-right order. Anything the scorer emits that is not listed
+# here still gets a column, appended in sorted order -- the table is built from
+# the keys actually present in candidates.json, never from a hardcoded list, so
+# a new signal shows up instead of being silently dropped.
+_SIGNAL_ORDER = ("audio_energy", "speech", "scene_density", "hook_bonus", "penalty")
+
+
+def signal_columns(clips: "list[ClipView]") -> list[str]:
+    seen: set[str] = set()
+    for clip in clips:
+        seen.update(clip.signal_scores or {})
+    known = [k for k in _SIGNAL_ORDER if k in seen]
+    return known + sorted(seen - set(known))
+
+
+def ranked_clips(clips: "list[ClipView]") -> "list[ClipView]":
+    """Score descending. Ties keep their existing order, which is candidate rank."""
+    return sorted(clips, key=lambda c: c.score, reverse=True)
+
+
+def _compare_row_html(campaign_id: str, rank: int, clip: ClipView, columns: list[str]) -> str:
+    status = clip.entry_status
+    badges = [
+        f'<span class="pill {entry_status_class(status)}">'
+        f"{esc(ENTRY_STATUS_LABELS[status])}</span>"
+    ]
+    if clip.violations:
+        badges.append(f'<span class="pill st-fail">{len(clip.violations)} violated</span>')
+    if clip.manual_items:
+        badges.append(f'<span class="pill st-manual">{len(clip.manual_items)} manual</span>')
+    if not clip.rendered:
+        badges.append('<span class="pill st-unknown">not rendered</span>')
+
+    cells = []
+    for key in columns:
+        raw = (clip.signal_scores or {}).get(key)
+        if raw is None:
+            cells.append('<td class="num absent" title="not reported for this candidate">&mdash;</td>')
+        else:
+            try:
+                cells.append(f'<td class="num">{float(raw):.4f}</td>')
+            except (TypeError, ValueError):
+                cells.append(f'<td class="num">{esc(raw)}</td>')
+
+    why = "; ".join(clip.reasons) if clip.reasons else "no reason recorded"
+    link = f"/ui/campaigns/{esc(campaign_id)}/clips/{esc(clip.clip_id)}"
+    return (
+        "<tr>"
+        f'<td class="num rank">{rank}</td>'
+        f'<td class="clip"><a href="{link}">{esc(clip.clip_id)}</a>'
+        f'<span class="mono window">{clip.start:.2f}s &rarr; {clip.end:.2f}s '
+        f"({clip.duration:.2f}s)</span></td>"
+        f'<td class="num score">{clip.score:.3f}</td>'
+        + "".join(cells)
+        + f'<td class="why">{esc(why)}</td>'
+        f'<td class="status">{"".join(badges)}</td>'
+        f'<td><a class="btn btn-small" href="{link}">Review</a></td>'
+        "</tr>"
+    )
+
+
+def compare_table_html(campaign_id: str, clips: "list[ClipView]") -> str:
+    if not clips:
+        return '<p class="empty">No candidates in this campaign.</p>'
+    columns = signal_columns(clips)
+    head = (
+        "<tr><th>#</th><th>Candidate</th><th>Score</th>"
+        + "".join(f'<th class="sig">{esc(c)}</th>' for c in columns)
+        + "<th>Why this moment</th><th>Compliance</th><th></th></tr>"
+    )
+    rows = "".join(
+        _compare_row_html(campaign_id, i, clip, columns)
+        for i, clip in enumerate(ranked_clips(clips), start=1)
+    )
+    return (
+        '<div class="table-scroll"><table class="compare">'
+        f"<thead>{head}</thead><tbody>{rows}</tbody></table></div>"
+    )
+
+
+# --------------------------------------------------------------------------
 # Routes
 # --------------------------------------------------------------------------
 
@@ -1056,6 +1140,49 @@ def _brief_markdown(values: dict, source_names: list[str], duration: str) -> str
         "or submitted anywhere; review and post manually.\n"
     )
     return "".join(parts)
+
+
+@router.get(
+    "/ui/campaigns/{campaign_id}/compare",
+    response_class=HTMLResponse,
+    include_in_schema=False,
+)
+def compare_page(campaign_id: str) -> HTMLResponse:
+    """All candidates side by side, ranked by score, with the signal breakdown.
+
+    Deliberately a RANKED COMPARISON, not a decision tree. The picker computes
+    a flat weighted sum of the signals below and sorts by it; candidates are
+    not eliminated in stages, so any staged/branching visualisation here would
+    misrepresent the algorithm. Turning this into a real decision tree would
+    mean changing how scoring is computed and logged, not how it is drawn.
+    """
+    try:
+        campaign_dir = resolve_campaign(campaign_id)
+    except llm_client.InvalidRequest as exc:
+        return error_page(422, "Invalid campaign id", str(exc))
+    except llm_client.CampaignNotFound as exc:
+        return error_page(404, "Campaign not found", str(exc))
+
+    view = build_campaign_view(campaign_dir)
+    if not view.ready:
+        return error_page(
+            409,
+            view.name,
+            view.problem,
+            hint=f"Run: python clipper.py run {campaign_dir}",
+        )
+
+    body = render(
+        "compare.html",
+        name=esc(view.name),
+        campaign_id=esc(view.campaign_id),
+        table=compare_table_html(view.campaign_id, view.clips),
+        count=str(len(view.clips)),
+    )
+    return page(
+        f"Compare candidates - {view.name}", body, banners=_env_banners(),
+        nav=_nav("list"), wide=True,
+    )
 
 
 @router.get(

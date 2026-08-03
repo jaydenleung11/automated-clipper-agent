@@ -1029,6 +1029,84 @@ else:
            "no dashboard route shadows a frozen-contract path")
 
 
+print("\n=== candidate comparison view (Phase 1) ===")
+
+# Column set is derived from candidates.json, never hardcoded. The fixture is
+# deliberately awkward for this: candidate_01 reports {"speech", "energy"} --
+# note "energy", NOT the "audio_energy" name the preferred order lists -- and
+# candidate_02 reports no signal_scores at all.
+_view = dashboard.build_campaign_view(campaign_dir)
+_cols = dashboard.signal_columns(_view.clips)
+expect("speech" in _cols, f"a known signal gets a column ({_cols})")
+expect("energy" in _cols, "an UNKNOWN signal name still gets a column, not dropped")
+expect(_cols.index("speech") < _cols.index("energy"),
+       "known signals sort ahead of unrecognised ones, which are appended")
+expect("hook_bonus" not in _cols,
+       "a signal absent from the data gets NO column -- the table reflects "
+       "what the scorer emitted, not what we expect it to emit")
+
+_ranked = dashboard.ranked_clips(_view.clips)
+expect([c.score for c in _ranked] == sorted([c.score for c in _view.clips], reverse=True),
+       f"candidates are ranked by score DESCENDING ({[c.score for c in _ranked]})")
+
+_table = dashboard.compare_table_html(CAMPAIGN_ID, _view.clips)
+expect("0.810" in _table, "the score is shown to 3dp")
+expect("&mdash;" in _table,
+       "a candidate missing a signal shows an em-dash, not 0.0 -- absent is "
+       "not the same as scored zero")
+expect("strong hook" in _table, "the 'why this moment' reason text is shown")
+expect(f'/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01' in _table,
+       "each row links into the existing per-candidate detail page")
+
+# Compliance badges must REUSE the existing states, not invent view-local ones.
+_allowed = set(dashboard.ENTRY_STATUS_LABELS.values())
+_shown = {lbl for lbl in _allowed if lbl in _table}
+expect(_shown, f"the comparison table shows real compliance verdicts ({_shown})")
+for _bad in ("BEST", "WINNER", "RECOMMENDED", "ELIMINATED", "REJECTED"):
+    expect(_bad not in _table.upper(),
+           f"no invented verdict language ({_bad}) -- ranking is not a verdict")
+
+if client is not None:
+    r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/compare")
+    expect(r.status_code == 200, f"compare view is 200 ({r.status_code})")
+    _t = r.text
+    expect("candidate_01" in _t and "candidate_02" in _t,
+           "every candidate appears, including the unrendered one")
+    # The honesty requirement: scoring is a flat weighted sum. A staged or
+    # branching presentation would claim candidates were filtered out in
+    # rounds, which is not what the picker does.
+    expect("ranked comparison" in _t, "the view states what it is")
+    expect("not a decision tree" in _t, "the view states what it is NOT")
+    expect("MANUAL is not a pass" in _t,
+           "the MANUAL rule is restated here too, not just on the detail page")
+    # Assert the DISCLAIMER is present rather than banning the words outright:
+    # the honest copy has to use "eliminated"/"knocked out" in order to deny
+    # them, so a naive substring ban fails on the very sentence it wants.
+    expect("not</em> eliminated in stages" in _t or "not eliminated in stages" in _t,
+           "the view explicitly denies staged elimination")
+    expect("flat weighted sum" in _t,
+           "the view names the actual algorithm, so the ranking is not mistaken "
+           "for a sequence of filtering decisions")
+    # These would only appear in a genuine tree/bracket UI -- there is no
+    # honest reason for the words to be here at all.
+    for _tree_word in ("round 1", "stage 1", "semi-final", "bracket", "survived"):
+        expect(_tree_word.lower() not in _t.lower(),
+               f"no staged-elimination language ({_tree_word!r})")
+
+    # Additive, not a replacement.
+    r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01")
+    expect(r.status_code == 200,
+           "the per-candidate detail page still exists and was not replaced")
+    r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}")
+    expect(f"/ui/campaigns/{CAMPAIGN_ID}/compare" in r.text,
+           "the campaign page links to the comparison view")
+
+    r = client.get("/ui/campaigns/no-such-campaign/compare")
+    expect(r.status_code == 404, f"unknown campaign is 404 ({r.status_code})")
+    r = client.get("/ui/campaigns/..%2Fetc/compare")
+    expect(r.status_code in (404, 422),
+           f"the compare route validates campaign_id like every other ({r.status_code})")
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")

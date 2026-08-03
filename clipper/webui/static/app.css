@@ -171,3 +171,22 @@ video { width: 100%; max-height: 62vh; background: #000; border-radius: 6px; }
   max-width: 1400px; margin: 30px auto; padding: 16px 20px;
   border-top: 1px solid var(--line); color: var(--muted); font-size: 13px;
 }
+
+/* --- candidate comparison (ranked table, not a decision tree) ------------ */
+.btn-small { padding: 4px 10px; font-size: 13px; }
+.table-scroll { overflow-x: auto; }
+table.compare { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.compare th, table.compare td {
+  border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left;
+  vertical-align: top;
+}
+table.compare thead th { white-space: nowrap; color: var(--muted); font-weight: 600; }
+table.compare td.num, table.compare th.sig { text-align: right; font-variant-numeric: tabular-nums; }
+table.compare td.rank { color: var(--muted); }
+table.compare td.score { font-weight: 700; }
+table.compare td.absent { color: var(--muted); }
+table.compare tbody tr:first-child td.score { color: var(--ok, inherit); }
+table.compare td.clip a { font-weight: 600; }
+table.compare td.clip .window { display: block; color: var(--muted); font-size: 12px; }
+table.compare td.why { max-width: 320px; color: var(--muted); }
+table.compare td.status .pill { margin: 0 4px 4px 0; }
