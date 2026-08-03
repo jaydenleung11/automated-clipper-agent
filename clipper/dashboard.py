@@ -122,6 +122,13 @@ UNVERIFIED_NOTICE = (
     "Compliance could NOT be checked for this clip. Treat it as unknown, never "
     "as a pass."
 )
+# The chat contract's alarm state: `compliance_complete: false` means an edit
+# EXECUTED and its Python verdict is missing. Read from the response, never
+# inferred by correlating compliance[] against tool_calls[].mutating.
+COMPLIANCE_INCOMPLETE_NOTICE = (
+    "An edit ran but no compliance verdict came back. Treat this clip as "
+    "unchecked, not as a pass."
+)
 PROSE_DISCLAIMER = (
     "Model prose. Not a compliance verdict - the verdicts below come from the "
     "deterministic Python check."
@@ -328,8 +335,13 @@ class ClipView:
     # check could not run at all -- unknown, never a pass.
     check_ok: bool
     check_message: str
-    report: Optional[dict]
-    violations: list[str] = field(default_factory=list)
+    # The verdict, minted through the CHAT CONTRACT'S OWN type. `status` and
+    # `report` are formally coupled -- clean/violations always carries a report,
+    # unverified never does -- and ComplianceEntry.__post_init__ refuses to
+    # build either half of that disagreement. Holding the entry (rather than a
+    # loose report dict plus a separately-computed status) is what stops this
+    # module drifting back into emitting a "VIOLATES" badge with a null report.
+    compliance: llm_client.ComplianceEntry
     manual_items: list[str] = field(default_factory=list)
     quality: Optional[dict] = None
     revision: int = 0
@@ -352,12 +364,25 @@ class ClipView:
     def duration(self) -> float:
         return max(0.0, self.end - self.start)
 
+    # `report`, `violations` and `entry_status` are READ OFF the one entry
+    # rather than stored beside it, so no render path (list page, review page,
+    # or the live-refresh JSON) can show a badge that disagrees with its own
+    # detail block. They are properties, not fields: there is no way to set one
+    # of the three and leave the others behind.
+
+    @property
+    def report(self) -> Optional[dict]:
+        """Verbatim ComplianceReport dict, or None when the check produced none."""
+        return self.compliance.report
+
+    @property
+    def violations(self) -> list[str]:
+        return list(self.compliance.violations)
+
     @property
     def entry_status(self) -> str:
         """Same closed set the chat contract uses for `compliance[].status`."""
-        if self.report is None:
-            return "unverified"
-        return "violations" if self.violations else "clean"
+        return self.compliance.status
 
 
 @dataclass
@@ -406,6 +431,28 @@ def _brief_summary(session: CampaignSession) -> dict:
     }
 
 
+def _compliance_entry(result: ToolResult, clip_id: str) -> llm_client.ComplianceEntry:
+    """One clip's verdict, built by the chat contract's own factory.
+
+    Deliberately not hand-constructed here. `ComplianceEntry.from_tool_result`
+    is the single place a clean/violations entry is minted, and it degrades a
+    missing report to `unverified` instead of raising -- so a check that came
+    back without a report reads as UNKNOWN, never as clean, on this path too.
+    """
+    entry = llm_client.ComplianceEntry.from_tool_result(
+        result, after_tool="", fallback_clip_id=clip_id
+    )
+    # The tool failing (an unrendered clip, an ffprobe that blew up) does not
+    # make the verdict fake, and it does not make it a pass either -- it is
+    # already `unverified` above, because a failed check returns no report.
+    entry.after_tool_ok = result.ok
+    if entry.status == "unverified" and not result.ok and result.message:
+        # The real reason ("has not been rendered yet") beats the factory's
+        # generic wording. Still unverified either way.
+        entry.error = result.message
+    return entry
+
+
 def _clip_view(session: CampaignSession, clip_id: str, marks: dict) -> ClipView:
     candidate = session.candidates[clip_id]
     clip_path = session.clip_path(clip_id)
@@ -422,8 +469,7 @@ def _clip_view(session: CampaignSession, clip_id: str, marks: dict) -> ClipView:
         clip_path=clip_path,
         check_ok=result.ok,
         check_message=result.message,
-        report=result.compliance,
-        violations=list(result.violations),
+        compliance=_compliance_entry(result, clip_id),
         manual_items=list(data.get("manual_items") or []),
         quality=data.get("quality"),
         revision=int(data.get("revision") or (edit.revision if edit else 0)),
@@ -656,8 +702,15 @@ def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
         '<form class="chat-form" id="chat-form">'
         '<textarea id="chat-message" rows="3" placeholder="e.g. make candidate_01 a '
         'bit tighter" required></textarea>'
-        '<label class="reset"><input type="checkbox" id="chat-reset"> '
-        "Start a fresh conversation for this campaign</label>"
+        # "Clear chat history", never "reset": the endpoint clears this
+        # campaign's CHAT HISTORY and nothing else. "transcript" means the
+        # faster-whisper SPEECH transcript everywhere else in this codebase, and
+        # nothing behind this box can delete one -- so the box must not imply it
+        # might. The id is read by app.js as "#chat-reset-history".
+        '<label class="reset"><input type="checkbox" id="chat-reset-history"> '
+        "Clear chat history &mdash; starts a fresh conversation for this "
+        "campaign. Does not touch your clips, renders or speech transcripts."
+        "</label>"
         '<button type="submit" id="chat-send">Send</button>'
         "</form>"
         '<p class="hint boundary">This tool never posts, submits, uploads or schedules '
@@ -1249,6 +1302,16 @@ def clip_state_json(campaign_id: str, clip_id: str) -> JSONResponse:
 
     Same pass-through rule: `report` is exactly what the Python check returned,
     and is null (never an empty pass) when the check could not run.
+
+    The `{status, report}` half of this payload is not assembled here -- it is
+    `ComplianceEntry.to_dict()`, the same shape and the same constructor the
+    chat contract's `compliance[]` uses, and it feeds the same
+    `renderComplianceEntry()` in app.js. That matters because the contract now
+    guarantees `report == null` iff `status == "unverified"`, and this
+    live-refresh path is the one place that could quietly reintroduce a
+    "VIOLATES" badge sitting above a null report. Building the pair through the
+    type that refuses it makes the guarantee structural rather than a docstring
+    claim. Everything else here is extra keys the sidebar also uses.
     """
     try:
         campaign_dir = resolve_campaign(campaign_id)
@@ -1265,18 +1328,28 @@ def clip_state_json(campaign_id: str, clip_id: str) -> JSONResponse:
     if not view.clips:
         return JSONResponse({"error": "no such clip"}, status_code=404)
     clip = view.clips[0]
-    return JSONResponse(
+    payload = clip.compliance.to_dict()
+    payload.update(
         {
-            "clip_id": clip.clip_id,
-            "status": clip.entry_status,
-            "after_tool_ok": clip.check_ok,
             "message": clip.check_message,
-            "violations": clip.violations,
             "manual_items": clip.manual_items,
-            "report": clip.report,
             "revision": clip.revision,
             "settings": clip.settings,
             "rendered": clip.rendered,
             "history": clip.history,
         }
     )
+    # Belt-and-braces on top of the constructor, because this is the exact
+    # disagreement the contract forbids and a dict is easy to edit later. A
+    # plain `raise`, not an `assert`: `python -O` strips asserts, and this must
+    # not be the check that quietly stops running. Failing here means the
+    # sidebar keeps the server-rendered verdict it already has, which is the
+    # right way to lose -- unlike shipping a badge that contradicts its report.
+    if (payload["report"] is None) != (payload["status"] == "unverified"):
+        raise RuntimeError(
+            f"clip_state_json would have emitted status={payload['status']!r} "
+            f"with report="
+            f"{'null' if payload['report'] is None else 'a report'} -- a badge "
+            f"whose detail block contradicts it"
+        )
+    return JSONResponse(payload)

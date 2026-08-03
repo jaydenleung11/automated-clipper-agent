@@ -895,7 +895,7 @@ class ChatHistoryStore:
         self.path = Path(path)
         self.messages: list[dict] = messages or []
         self.load_note: Optional[str] = None
-        # Which model last wrote to this transcript. The engine updates it when
+        # Which model last wrote to this chat history. The engine updates it when
         # a fallback tier answers, so the file records what actually replied.
         self.model_note: str = CHAT_MODEL
 
@@ -948,13 +948,18 @@ class ChatHistoryStore:
             "model": self.model_note,
             "messages": self.messages,
         }
-        # Write-then-replace: a crash mid-write must not destroy the transcript.
+        # Write-then-replace: a crash mid-write must not destroy the history.
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(self.path)
         return self.path
 
     def clear(self) -> None:
+        """Drop this campaign's CONVERSATION. Not the speech transcript.
+
+        Clips, clip_state.json, renders and the cached faster-whisper transcript
+        are all untouched -- this object only ever owns chat_history.json.
+        """
         self.messages = []
 
 
@@ -993,13 +998,31 @@ class ToolCallRecord:
 
 @dataclass
 class ComplianceEntry:
-    """A Python-produced verdict. Never parsed out of the model's prose."""
+    """A Python-produced verdict. Never parsed out of the model's prose.
+
+    `status` and `report` are formally coupled, and the coupling is enforced in
+    `__post_init__` rather than left as a convention:
+
+        clean / violations  ->  `report` MUST be present
+        unverified          ->  `report` MUST be absent
+
+    Both directions matter, because a client renders the two separately: a
+    "VIOLATES the brief" badge above an empty detail block, or an
+    "UNVERIFIED - not a pass" badge above a full green report, are each a badge
+    disagreeing with its own evidence. Making the pair unconstructible is the
+    only way that disagreement stops being a thing a future edit can reintroduce.
+
+    Construct verdict entries through `from_tool_result`, never by hand: a tool
+    that returns ok=True with no report at all is a real possibility
+    (`ToolResult.compliance` is Optional), and the factory turns that into an
+    honest `unverified` instead of raising inside the guardrail.
+    """
 
     clip_id: str
     status: str  # clean | violations | unverified
     after_tool: str = ""
     violations: list[str] = field(default_factory=list)
-    # Verbatim ComplianceReport.to_dict(); None only when status is unverified.
+    # Verbatim ComplianceReport.to_dict(). Present iff status is not unverified.
     report: Optional[dict] = None
     error: Optional[str] = None
     # False when the tool this check followed reported FAILURE. The verdict is
@@ -1013,6 +1036,63 @@ class ComplianceEntry:
                 f"compliance status {self.status!r} is not one of "
                 f"{sorted(COMPLIANCE_STATUSES)}"
             )
+        if self.status == "unverified":
+            if self.report is not None:
+                raise ValueError(
+                    "compliance status 'unverified' cannot carry a report: "
+                    "'unverified' means the check did not produce a verdict, so "
+                    "a report attached to it would contradict its own badge. "
+                    "Use status 'clean' or 'violations' if there really is one."
+                )
+        elif self.report is None:
+            raise ValueError(
+                f"compliance status {self.status!r} requires a report: a "
+                f"verdict with no evidence renders as a badge whose detail "
+                f"block silently disagrees with it. Use 'unverified' (with an "
+                f"`error`) when the check could not produce a report -- "
+                f"'unverified' is never a pass, so nothing is hidden by it."
+            )
+
+    @classmethod
+    def unverified(
+        cls, clip_id: str, after_tool: str, error: str
+    ) -> "ComplianceEntry":
+        """The check did not produce a verdict. Never a pass, never silence."""
+        return cls(
+            clip_id=clip_id,
+            status="unverified",
+            after_tool=after_tool,
+            error=error,
+        )
+
+    @classmethod
+    def from_tool_result(
+        cls, result: ToolResult, after_tool: str, fallback_clip_id: str = ""
+    ) -> "ComplianceEntry":
+        """Build an entry from a successful `check_requirement_compliance`.
+
+        The one place a clean/violations entry is minted, so the "a verdict
+        always carries its report" invariant has exactly one thing to police.
+        A missing report degrades to `unverified` here instead of raising: the
+        guardrail must never be the thing that takes a turn down, and a clip
+        whose report went missing is genuinely unknown, not clean.
+        """
+        clip_id = result.clip_id or fallback_clip_id
+        if result.compliance is None:
+            return cls.unverified(
+                clip_id,
+                after_tool,
+                "the compliance check reported success but returned no report, "
+                "so there is no verdict to show. Treat compliance as unknown, "
+                "not as a pass.",
+            )
+        return cls(
+            clip_id=clip_id,
+            status="violations" if result.violations else "clean",
+            after_tool=after_tool,
+            violations=list(result.violations),
+            report=result.compliance,
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -1044,6 +1124,41 @@ class ChatTurnResult:
     provider_label: str = PRIMARY_PROVIDER.label
     provider_fallback: bool = False
     provider_chain: list[ProviderAttempt] = field(default_factory=list)
+    # Mutating tool calls that actually EXECUTED this turn -- incremented the
+    # moment the handler returns, so it counts edits that reached the renderer
+    # whether they succeeded or failed. Calls rejected before dispatch (bad JSON
+    # arguments, a non-object argument, an unknown tool name) never touched a
+    # clip and are deliberately not counted here.
+    edits_executed: int = 0
+
+    # -- "did the guardrail run?", answered by the response itself -----------
+    #
+    # Without these a client has to correlate `compliance[]` against
+    # `tool_calls[].mutating` to tell "no clip was modified" (empty array is
+    # correct and clean) from "a clip was modified and its verdict went
+    # missing" (empty array is an alarm). That inference used to live in the
+    # dashboard, which means it lived in exactly one client and every other
+    # client read a missing verdict as a pass. Both are derived, never stored,
+    # so they cannot drift from the arrays they describe.
+
+    @property
+    def compliance_ran(self) -> bool:
+        """True when the deterministic Python check produced at least one verdict."""
+        return bool(self.compliance)
+
+    @property
+    def compliance_complete(self) -> bool:
+        """True when every executed edit has a Python verdict in `compliance[]`.
+
+        False is the alarm state: an edit ran and its verdict is missing. It is
+        computed here rather than left to the client precisely so that a client
+        which renders nothing but this flag still cannot mistake a missing
+        verdict for a clean one.
+        """
+        verdicts = sum(
+            1 for c in self.compliance if c.after_tool in MUTATING_TOOLS
+        )
+        return verdicts >= self.edits_executed
 
     def redact_in_place(self) -> "ChatTurnResult":
         """Sweep every string this turn will hand out. Returns self.
@@ -1086,6 +1201,15 @@ class ChatTurnResult:
             "provider_label": self.provider_label,
             "provider_fallback": self.provider_fallback,
             "provider_chain": [a.to_dict() for a in self.provider_chain],
+            "compliance_ran": self.compliance_ran,
+            "edits_executed": self.edits_executed,
+            "compliance_complete": self.compliance_complete,
+            # A complete turn says so about itself. `error_body` flips this to
+            # true on the partial it attaches to an error, so a body that has
+            # been cached, logged, or replayed out of context still carries the
+            # fact that it is a fragment of a FAILED turn -- rather than being
+            # shape-identical to a 200 and readable as a successful one.
+            "partial": False,
         }
 
 
@@ -1148,6 +1272,22 @@ def incomplete_turn_notice(result: ChatTurnResult) -> str:
     return " ".join(bits)
 
 
+def mark_partial(turn_body: dict) -> dict:
+    """Stamp a turn body as a fragment of a FAILED turn. Returns a copy.
+
+    A partial is shape-identical to a 200 body, which is convenient -- a client
+    renders it with the same code -- and dangerous, because once it is detached
+    from the error that carried it (cached, logged, replayed, forwarded) there
+    is nothing left in it saying the turn did not finish. So it says so itself.
+    `ChatTurnResult.to_dict` already emits `partial: false`; this is the only
+    thing that ever sets it true, and the field is always present either way, so
+    the marker cannot be missing-and-therefore-ambiguous.
+    """
+    marked = dict(turn_body)
+    marked["partial"] = True
+    return marked
+
+
 def error_body(code: str, message: str, partial: Optional[dict] = None) -> dict:
     """Build the one error body shape. No web framework involved.
 
@@ -1158,11 +1298,12 @@ def error_body(code: str, message: str, partial: Optional[dict] = None) -> dict:
     JSONResponse.
 
     `error` keeps its two documented keys. `partial` is a sibling, present only
-    when a turn failed after it had already executed tool calls.
+    when a turn failed after it had already executed tool calls, and marked
+    `partial: true` inside itself so it can never be mistaken for a 200.
     """
     body: dict = {"error": {"code": code, "message": redact(message)}}
     if partial is not None:
-        body["partial"] = redact_payload(partial)
+        body["partial"] = mark_partial(redact_payload(partial))
     return body
 
 
@@ -1767,6 +1908,18 @@ OUTCOME_REASONS: dict[str, str] = {
     "skipped_no_key": "no key configured",
 }
 
+# The success outcome has no "why it did not answer" reason, by definition, so
+# it is named here rather than being a hole in OUTCOME_REASONS.
+ANSWERED_OUTCOME = "answered"
+
+# The closed set the contract documents. `ProviderAttempt` validates against
+# this, so a NEW outcome cannot reach a response body until someone has written
+# down what it means -- the failure is a loud ValueError at construction, not a
+# tier quietly rendering as whatever `.get(outcome, outcome)` falls back to.
+# A source-scanning test can only see the call sites it recognises; this sees
+# all of them.
+PROVIDER_OUTCOMES: frozenset = frozenset(OUTCOME_REASONS) | {ANSWERED_OUTCOME}
+
 
 @dataclass
 class ProviderAttempt:
@@ -1784,6 +1937,17 @@ class ProviderAttempt:
     model_source: str = "default"
     # How many HTTP attempts this tier got. >1 only when a 5xx was retried.
     attempts: int = 1
+
+    def __post_init__(self) -> None:
+        if self.outcome not in PROVIDER_OUTCOMES:
+            raise ValueError(
+                f"provider outcome {self.outcome!r} is not one of "
+                f"{sorted(PROVIDER_OUTCOMES)}. Add it to OUTCOME_REASONS with "
+                f"the sentence a user should read, and to OUTCOME_REASONS / "
+                f"OUTCOME_ACTION in webui/static/app.js, before emitting it: an "
+                f"unlabelled outcome renders as a bare token or, worse, "
+                f"inherits another outcome's explanation."
+            )
 
     def to_dict(self) -> dict:
         return {
@@ -2173,7 +2337,7 @@ class ChatEngine:
         # The resolved id, which may differ from the tier's default constant.
         self.model = self.router.active_model or config.model
         self._client = self.router.client_for(config)
-        # The transcript records who actually replied, not who we hoped would.
+        # The chat history records who actually replied, not who we hoped would.
         self.history.model_note = config.model
         return response
 
@@ -2188,38 +2352,25 @@ class ChatEngine:
         FAIL instead of a MANUAL.
         """
         if not clip_id:
-            return ComplianceEntry(
-                clip_id="",
-                status="unverified",
-                after_tool=after_tool,
-                error=(
-                    "the edit reported no clip id, so the compliance check could "
-                    "not be targeted at a clip"
-                ),
+            return ComplianceEntry.unverified(
+                "",
+                after_tool,
+                "the edit reported no clip id, so the compliance check could "
+                "not be targeted at a clip",
             )
         try:
             result = self.dispatch[COMPLIANCE_TOOL](clip_id=clip_id)
         except Exception as exc:  # noqa: BLE001 - never let this be silence
-            return ComplianceEntry(
-                clip_id=clip_id,
-                status="unverified",
-                after_tool=after_tool,
-                error=f"compliance check raised {type(exc).__name__}: {exc}",
+            return ComplianceEntry.unverified(
+                clip_id,
+                after_tool,
+                f"compliance check raised {type(exc).__name__}: {exc}",
             )
 
         if not result.ok:
-            return ComplianceEntry(
-                clip_id=clip_id,
-                status="unverified",
-                after_tool=after_tool,
-                error=result.message,
-            )
-        return ComplianceEntry(
-            clip_id=result.clip_id or clip_id,
-            status="violations" if result.violations else "clean",
-            after_tool=after_tool,
-            violations=list(result.violations),
-            report=result.compliance,
+            return ComplianceEntry.unverified(clip_id, after_tool, result.message)
+        return ComplianceEntry.from_tool_result(
+            result, after_tool=after_tool, fallback_clip_id=clip_id
         )
 
     @staticmethod
@@ -2309,6 +2460,13 @@ class ChatEngine:
         # ToolResult(ok=False). Checking `.ok` is therefore mandatory -- a
         # failure never arrives as an exception.
         tool_result: ToolResult = handler(**args)
+        if record.mutating:
+            # Counted the instant the handler returns, before anything can go
+            # wrong below: from here on the clip file may already have been
+            # replaced, so the turn owes the caller a verdict for it. This is
+            # what makes `compliance_complete` false rather than absent if the
+            # check that follows never appends one.
+            result.edits_executed += 1
         record.ok = bool(tool_result.ok)
         record.message = tool_result.message
         record.clip_id = tool_result.clip_id or str(args.get("clip_id", ""))
@@ -2325,19 +2483,12 @@ class ChatEngine:
             # The model asked for the check itself. The verdict still has to
             # reach the user through Python, not through the model's summary.
             entry = (
-                ComplianceEntry(
-                    clip_id=tool_result.clip_id or record.clip_id,
-                    status="violations" if tool_result.violations else "clean",
-                    after_tool=name,
-                    violations=list(tool_result.violations),
-                    report=tool_result.compliance,
+                ComplianceEntry.from_tool_result(
+                    tool_result, after_tool=name, fallback_clip_id=record.clip_id
                 )
                 if tool_result.ok
-                else ComplianceEntry(
-                    clip_id=record.clip_id,
-                    status="unverified",
-                    after_tool=name,
-                    error=tool_result.message,
+                else ComplianceEntry.unverified(
+                    record.clip_id, name, tool_result.message
                 )
             )
             result.compliance.append(entry)
@@ -2570,7 +2721,7 @@ class ChatEngine:
                     pass
             raise
         finally:
-            # The transcript is saved even when the provider call blew up
+            # The chat history is saved even when the provider call blew up
             # mid-turn, so a completed edit is never lost from the record.
             try:
                 self.history.save()
@@ -2614,14 +2765,41 @@ def run_chat_turn(
     *,
     campaigns_dir: Optional[Path] = None,
     client: Any = None,
-    reset: bool = False,
+    reset_chat_history: bool = False,
+    reset: Optional[bool] = None,
 ) -> ChatTurnResult:
-    """One user turn, end to end. This is what the endpoint calls."""
+    """One user turn, end to end. This is what the endpoint calls.
+
+    `reset_chat_history` clears THIS CAMPAIGN'S CONVERSATION (`chat_history.json`)
+    before the turn. It does not touch clips, clip_state.json, renders, or the
+    speech transcript.
+
+    It was called `reset` and documented as clearing "the transcript", which in
+    every other file in this project means the faster-whisper SPEECH transcript
+    that drives captions. Nothing in the chat loop has ever been able to delete
+    that, but the name invited someone to believe it could -- and the mistake
+    runs the dangerous way round, since a user reaching for "clear the chat"
+    could reasonably fear they were about to throw away transcription work.
+
+    `reset` is still accepted as a deprecated alias so no caller breaks
+    mid-rename. It is not a second switch: passing both with different values is
+    rejected rather than silently resolved, because guessing which one the
+    caller meant is exactly how a history gets wiped that was not meant to be.
+    """
+    if reset is not None:
+        if reset_chat_history and not reset:
+            raise InvalidRequest(
+                "'reset' and 'reset_chat_history' were both given with "
+                "conflicting values. 'reset' is the deprecated alias of "
+                "'reset_chat_history'; send only 'reset_chat_history'."
+            )
+        reset_chat_history = bool(reset_chat_history or reset)
+
     campaign_dir = resolve_campaign_dir(campaign_id, campaigns_dir)
     with campaign_lock(campaign_id):
         session = open_session(campaign_dir)
         history = ChatHistoryStore.load(session.output_dir)
-        if reset:
+        if reset_chat_history:
             history.clear()
             history.load_note = None
         engine = ChatEngine(session, history, client)

@@ -1,13 +1,16 @@
 /* Chat sidebar for the Clipper Agent dashboard.
  *
  * Talks to the frozen contract at POST /chat/{campaign_id} and renders what it
- * gets back. Three rules this file exists to honour:
+ * gets back. Four rules this file exists to honour:
  *
  *  1. compliance[] is the answer. `reply` is prose and is NEVER parsed for
  *     state, never allowed to contradict a verdict.
  *  2. MANUAL is not a pass. Every element status is rendered verbatim.
  *  3. A 502/503 does not mean nothing happened. If the error body carries a
- *     `partial` sibling, its compliance array is rendered exactly as on a 200.
+ *     `partial` sibling, its compliance array is rendered exactly as on a 200,
+ *     and that body says `partial: true` about itself.
+ *  4. "Did the guardrail run?" is READ from the body (`compliance_complete`),
+ *     never re-derived here by correlating arrays against each other.
  *
  * The label constants below are duplicated verbatim from clipper/dashboard.py
  * (which renders the same verdicts server-side). tests/test_dashboard.py fails
@@ -24,6 +27,7 @@ const MANUAL_LEGEND = "MANUAL is not a pass. It means the file cannot answer thi
 const AFTER_TOOL_FAILED_LABEL = "EDIT REPORTED FAILURE - the clip file may have changed anyway. Needs your eyes.";
 const PARTIAL_NOTICE = "This turn failed AFTER edits had already been written to disk. Nothing was rolled back. The verdicts below are real.";
 const UNVERIFIED_NOTICE = "Compliance could NOT be checked for this clip. Treat it as unknown, never as a pass.";
+const COMPLIANCE_INCOMPLETE_NOTICE = "An edit ran but no compliance verdict came back. Treat this clip as unchecked, not as a pass.";
 const PROSE_DISCLAIMER = "Model prose. Not a compliance verdict - the verdicts below come from the deterministic Python check.";
 
 const ELEMENT_CLASS = {"PASS": "st-pass", "FAIL": "st-fail", "MANUAL": "st-manual"};
@@ -87,6 +91,11 @@ function pill(cls, text) { return el("span", "pill " + cls, text); }
 
 function renderReport(report, errorText) {
   const box = el("div", "report");
+  // `report == null` is exactly `status === "unverified"` -- the contract now
+  // enforces that pair when the entry is CONSTRUCTED (llm_client.ComplianceEntry
+  // refuses both halves of the disagreement), so a null report here can only
+  // mean "the check did not produce a verdict". It is never an empty pass, and
+  // a "VIOLATES" badge can never arrive above this block.
   if (!report) {
     box.className = "report report-unverified";
     box.appendChild(el("p", "unverified", UNVERIFIED_NOTICE));
@@ -166,6 +175,16 @@ function renderComplianceEntry(entry) {
 /* --- turn rendering ------------------------------------------------------- */
 
 function renderTurnBody(container, body) {
+  // The body self-identifies as a fragment of a FAILED turn. Reading it from
+  // the body rather than from "we happen to be inside renderError" means the
+  // warning survives the body being cached, logged, replayed or forwarded away
+  // from the error that carried it -- at which point nothing else in it says
+  // the turn did not finish. `=== true` so a 200 (which carries
+  // `partial: false`) and an older body lacking the field are both quiet.
+  if (body.partial === true) {
+    container.appendChild(el("p", "banner banner-danger", PARTIAL_NOTICE));
+  }
+
   if (body.truncated) {
     container.appendChild(el("p", "banner banner-warn",
       "The model hit the round-trip cap for this turn. The tool calls listed still really ran."));
@@ -195,9 +214,32 @@ function renderTurnBody(container, body) {
     compliance.forEach(function (entry) {
       container.appendChild(renderComplianceEntry(entry));
     });
-  } else if ((body.tool_calls || []).some(function (c) { return c.mutating; })) {
-    container.appendChild(el("p", "banner banner-warn",
-      "An edit ran but no compliance verdict came back. Treat this clip as unchecked, not as a pass."));
+  }
+
+  /* The alarm state, READ from the response instead of re-derived here.
+   *
+   * This used to correlate compliance[] against tool_calls[].mutating, which
+   * was wrong in both directions. It fired on a mutating call REJECTED before
+   * dispatch -- bad JSON arguments, unknown tool -- where no clip was ever
+   * touched and there is correctly nothing to check. And it stayed quiet in the
+   * case it existed for: an edit that really executed while its verdict went
+   * missing, whenever the arrays did not line up the way the inference assumed.
+   * `compliance_complete` is computed server-side from edits that ACTUALLY
+   * executed, so it answers the question directly.
+   *
+   * `=== false` on purpose: a body from an older server that lacks the field is
+   * undefined here and must not flip the alarm on. Not an `else if` either --
+   * compliance[] can be non-empty and still be short a verdict (two edits, one
+   * verdict), which is exactly the case the old correlation could not see.
+   */
+  if (body.compliance_complete === false) {
+    let text = COMPLIANCE_INCOMPLETE_NOTICE;
+    const edits = Number(body.edits_executed);
+    if (edits > 0) {
+      text += " (" + edits + " edit(s) executed, " + compliance.length +
+              " verdict(s) returned.)";
+    }
+    container.appendChild(el("p", "banner banner-danger", text));
   }
 
   (body.warnings || []).forEach(function (w) {
@@ -270,15 +312,12 @@ function refreshClip(root, clipsChanged) {
       const fresh = el("div");
       fresh.appendChild(el("p", "hint",
         "Re-checked just now, after the edit. Reload the page for the full detail view."));
-      fresh.appendChild(renderComplianceEntry({
-        clip_id: state.clip_id,
-        status: state.status,
-        after_tool: "",
-        after_tool_ok: state.after_tool_ok,
-        violations: state.violations,
-        report: state.report,
-        error: state.after_tool_ok ? "" : state.message
-      }));
+      // `state` IS a compliance entry -- the dashboard builds this payload with
+      // the same llm_client.ComplianceEntry the chat contract uses, so its
+      // {status, report} pair carries the same enforced coupling. Passing it
+      // straight through beats re-assembling the fields here, which is how the
+      // two paths would drift.
+      fresh.appendChild(renderComplianceEntry(state));
       const old = panel.querySelector(".live-recheck");
       if (old) old.remove();
       fresh.className = "live-recheck";
@@ -297,7 +336,12 @@ function renderError(root, turns, status, body) {
   // A failed turn can still have changed clips on disk. Render partial exactly
   // as a 200 -- an absent verdict must never read as a pass.
   if (body && body.partial) {
-    box.appendChild(el("p", "banner banner-danger", PARTIAL_NOTICE));
+    // renderTurnBody raises the notice itself off `partial: true` in the body.
+    // Announce it from context ONLY when that body does not self-identify (an
+    // older server), so the warning can never go missing and can never double.
+    if (body.partial.partial !== true) {
+      box.appendChild(el("p", "banner banner-danger", PARTIAL_NOTICE));
+    }
     renderTurnBody(box, body.partial);
     renderProvider(root, body.partial);
     refreshClip(root, body.partial.clips_changed || []);
@@ -310,7 +354,10 @@ function initChat(root) {
   const turns = root.querySelector("#turns");
   const form = root.querySelector("#chat-form");
   const input = root.querySelector("#chat-message");
-  const resetBox = root.querySelector("#chat-reset");
+  // "#chat-reset-history", not "#chat-reset": what this box clears is the CHAT
+  // HISTORY. "transcript" means the faster-whisper SPEECH transcript everywhere
+  // else in this codebase, and nothing behind this endpoint can delete one.
+  const resetBox = root.querySelector("#chat-reset-history");
   const send = root.querySelector("#chat-send");
 
   form.addEventListener("submit", function (event) {
@@ -330,7 +377,13 @@ function initChat(root) {
     fetch("/chat/" + encodeURIComponent(root.dataset.campaignId), {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({message: message, reset: !!(resetBox && resetBox.checked)})
+      // `reset_chat_history`, never the deprecated `reset` alias -- sending the
+      // old name still works but puts a DEPRECATED REQUEST FIELD line into
+      // warnings[] on every single turn, which this UI then renders at the user.
+      body: JSON.stringify({
+        message: message,
+        reset_chat_history: !!(resetBox && resetBox.checked)
+      })
     }).then(function (res) {
       return res.json().catch(function () { return null; }).then(function (body) {
         return {ok: res.ok, status: res.status, body: body};

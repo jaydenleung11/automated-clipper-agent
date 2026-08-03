@@ -24,7 +24,7 @@ import json
 import re
 import sys
 import tempfile
-from dataclasses import replace
+from dataclasses import fields as dc_fields, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -932,6 +932,8 @@ for key in (
     "warnings", "usage", "truncated", "model",
     # added by the provider chain -- nothing above was renamed or removed
     "provider", "provider_label", "provider_fallback", "provider_chain",
+    # added after the dashboard build -- again purely additive
+    "compliance_ran", "edits_executed", "compliance_complete", "partial",
 ):
     expect(key in body, f"response carries {key!r}")
 expect(body["campaign_id"] == "shape", "campaign_id echoes back")
@@ -2387,6 +2389,404 @@ expect(SERVER_SOURCE.count("_error_from(exc") == 2,
 
 
 # ==========================================================================
+print("\n=== 'did the guardrail run?' is answered by the response itself ===")
+# ==========================================================================
+#
+# An empty compliance[] used to mean two very different things -- "no clip was
+# modified" (fine) and "a clip was modified and its verdict went missing"
+# (alarm) -- separable only by correlating against tool_calls[].mutating. That
+# correlation lived in the dashboard, i.e. in exactly one client; every other
+# client read a missing verdict as a pass. These three fields answer it in the
+# body, so no client has to infer it.
+
+# 1. A turn with no tools at all: nothing ran, and it reads as nothing ran.
+sess = FakeSession(tmp / "ran_none", text_burned=True)
+eng = engine_for(sess, [FakeResponse(FakeMessage(content="Just chatting."))])
+res = eng.run_turn("hi", campaign_id="ran_none")
+body = res.to_dict()
+expect(body["compliance"] == [] and body["edits_executed"] == 0,
+       "no edit ran, so there is nothing to verify")
+expect(body["compliance_ran"] is False,
+       "compliance_ran is false when the Python check never ran")
+expect(body["compliance_complete"] is True,
+       "a turn with no edits is COMPLETE, not suspicious -- 0 verdicts owed")
+
+# 2. A real edit: the check ran, and the turn says so without the client
+#    having to look at tool_calls at all.
+sess = FakeSession(tmp / "ran_edit", text_burned=False)
+eng = engine_for(sess, [
+    FakeResponse(FakeMessage(tool_calls=[
+        FakeToolCall("c1", "update_captions",
+                     json.dumps({"clip_id": "candidate_01", "enabled": False}))])),
+    FakeResponse(FakeMessage(content="Captions off.")),
+])
+res = eng.run_turn("captions off", campaign_id="ran_edit")
+body = res.to_dict()
+expect(body["edits_executed"] == 1, "the executed edit is counted")
+expect(body["compliance_ran"] is True, "compliance_ran is true when a verdict exists")
+expect(body["compliance_complete"] is True,
+       "one edit, one verdict -> complete")
+expect(body["compliance"][0]["status"] == "violations",
+       "and the verdict itself is the real Python one")
+
+# 3. The alarm state, constructed directly: an edit executed and its verdict
+#    is missing. This is the case that used to be indistinguishable from (1).
+_alarm = ChatTurnResult(campaign_id="x")
+_alarm.tool_calls.append(ToolCallRecord(
+    id="c1", name="recut", ok=True, mutating=True, clip_id="candidate_01"))
+_alarm.edits_executed = 1
+_body = _alarm.to_dict()
+expect(_body["compliance"] == [] and _body["edits_executed"] == 1,
+       "fixture: an edit ran and no verdict came back")
+expect(_body["compliance_complete"] is False,
+       "a missing verdict for an executed edit is FALSE, not silence")
+expect(_body["compliance_ran"] is False,
+       "...and compliance_ran is false, so the two cases differ in the body")
+expect(ChatTurnResult(campaign_id="x").to_dict()["compliance_complete"] is True,
+       "while the empty turn stays complete -- the two are now distinguishable")
+
+# 4. An edit REJECTED before dispatch never touched a clip, so it must not be
+#    counted as owing a verdict. Counting it would manufacture a false alarm on
+#    every malformed tool call the model emits.
+sess = FakeSession(tmp / "ran_badargs", text_burned=True)
+eng = engine_for(sess, [
+    FakeResponse(FakeMessage(tool_calls=[
+        FakeToolCall("c1", "recut", "{not json")])),
+    FakeResponse(FakeMessage(content="Sorry, retrying.")),
+])
+res = eng.run_turn("recut it", campaign_id="ran_badargs")
+body = res.to_dict()
+expect(body["tool_calls"][0]["mutating"] is True,
+       "fixture: the call was for a mutating tool")
+expect(sess.calls == [], "fixture: the handler never actually ran")
+expect(body["edits_executed"] == 0,
+       "a call rejected before dispatch is not an executed edit")
+expect(body["compliance_complete"] is True,
+       "...so it does not raise a false alarm about a missing verdict")
+
+# 5. The fields are DERIVED, not stored: they cannot drift from the arrays
+#    they describe, however a future edit assembles the result.
+_derived = ChatTurnResult(campaign_id="x")
+expect(_derived.compliance_ran is False, "derived: no compliance -> false")
+_derived.compliance.append(ComplianceEntry.unverified("c", "recut", "probe failed"))
+expect(_derived.compliance_ran is True,
+       "derived: appending a verdict flips compliance_ran with no bookkeeping call")
+expect("compliance_ran" not in {f.name for f in dc_fields(ChatTurnResult)}
+       and "compliance_complete" not in {f.name for f in dc_fields(ChatTurnResult)},
+       "neither flag is a stored field that could be set inconsistently")
+
+# 6. An `unverified` verdict still counts as the guardrail having run: it is
+#    the honest "unknown", and it must not read as "nothing happened".
+sess = FakeSession(tmp / "ran_unverified", compliance_ok=False)
+eng = engine_for(sess, [
+    FakeResponse(FakeMessage(tool_calls=[
+        FakeToolCall("c1", "recut",
+                     json.dumps({"clip_id": "candidate_01", "start": 1.0}))])),
+    FakeResponse(FakeMessage(content="Recut.")),
+])
+res = eng.run_turn("recut", campaign_id="ran_unverified")
+body = res.to_dict()
+expect(body["compliance"][0]["status"] == "unverified", "fixture: the check failed")
+expect(body["compliance_ran"] is True and body["compliance_complete"] is True,
+       "an unverified verdict is still a verdict -- the edit is accounted for")
+expect(body["edits_executed"] == 1, "and the edit is still counted")
+
+
+# ==========================================================================
+print("\n=== report and status cannot disagree ===")
+# ==========================================================================
+#
+# A badge ("VIOLATES the brief") and its detail block are rendered separately.
+# If a verdict could carry no report, the badge would sit above an empty box --
+# or, the other way round, an "UNVERIFIED - not a pass" badge above a full
+# green report. Neither is now constructible.
+
+for _status in ("clean", "violations"):
+    try:
+        ComplianceEntry(clip_id="c", status=_status, report=None)
+        expect(False, f"a {_status!r} entry with report=None is rejected")
+    except ValueError as exc:
+        expect("requires a report" in str(exc),
+               f"a {_status!r} verdict CANNOT be built without its report")
+
+try:
+    ComplianceEntry(clip_id="c", status="unverified",
+                    report={"compliant": True, "results": []})
+    expect(False, "an unverified entry carrying a report is rejected")
+except ValueError as exc:
+    expect("cannot carry a report" in str(exc),
+           "the coupling holds in BOTH directions, so a badge cannot outrank "
+           "its own evidence")
+
+expect(ComplianceEntry(clip_id="c", status="clean",
+                       report={"compliant": True, "results": []}).report is not None,
+       "the legal combinations still construct normally")
+expect(ComplianceEntry.unverified("c", "recut", "why").report is None,
+       "the unverified factory produces the legal shape")
+
+# The invariant holds on every entry the ENGINE emits, not just hand-built ones.
+for _fixture, _kw in (
+    ("coupled_clean", {"text_burned": True}),
+    ("coupled_violations", {"text_burned": False}),
+    ("coupled_unverified", {"compliance_ok": False}),
+    ("coupled_raises", {"compliance_raises": True}),
+):
+    _s = FakeSession(tmp / _fixture, **_kw)
+    _e = engine_for(_s, [
+        FakeResponse(FakeMessage(tool_calls=[
+            FakeToolCall("c1", "update_audio",
+                         json.dumps({"clip_id": "candidate_01"}))])),
+        FakeResponse(FakeMessage(content="Done.")),
+    ])
+    _entries = _e.run_turn("swap the audio", campaign_id=_fixture).to_dict()["compliance"]
+    expect(bool(_entries), f"{_fixture}: an entry was emitted at all")
+    for _entry in _entries:
+        _has = _entry["report"] is not None
+        expect(_has == (_entry["status"] != "unverified"),
+               f"{_fixture}: status {_entry['status']!r} and report presence agree")
+
+# A tool that returns ok=True with NO report is a real possibility -- ToolResult
+# .compliance is Optional -- and it must degrade to unverified, not raise inside
+# the guardrail and not be dressed up as a pass.
+class NoReportSession(FakeSession):
+    def check_requirement_compliance(self, **kwargs):
+        self.calls.append(("check_requirement_compliance", kwargs))
+        return ToolResult(ok=True, tool="check_requirement_compliance",
+                          message="looks fine to me", clip_id="candidate_01",
+                          compliance=None, violations=[])
+
+
+sess = NoReportSession(tmp / "noreport")
+eng = engine_for(sess, [
+    FakeResponse(FakeMessage(tool_calls=[
+        FakeToolCall("c1", "recut",
+                     json.dumps({"clip_id": "candidate_01", "start": 1.0}))])),
+    FakeResponse(FakeMessage(content="Recut.")),
+])
+res = eng.run_turn("recut", campaign_id="noreport")
+_entry = res.to_dict()["compliance"][0]
+expect(_entry["status"] == "unverified",
+       f"an ok result with no report becomes UNVERIFIED (got {_entry['status']!r})")
+expect(_entry["report"] is None and _entry["error"],
+       "...carrying the reason instead of an empty verdict")
+expect("not as a pass" in _entry["error"],
+       "...and saying in words that it is not a pass")
+
+
+# ==========================================================================
+print("\n=== a partial says so about itself ===")
+# ==========================================================================
+#
+# A partial is deliberately shape-identical to a 200 so one renderer handles
+# both. That is also the risk: detached from the error that carried it --
+# cached, logged, replayed -- nothing in it said the turn had failed.
+
+sess = FakeSession(tmp / "marker", text_burned=False)
+eng = chain_engine(sess, {"qwen": QuotaAfterOneCall([]), "groq": QuotaClient([]),
+                          "openrouter": QuotaClient([]), "gemini": QuotaClient([]),
+                          "ollama": QuotaClient([])})
+try:
+    eng.run_turn("recut candidate_01", campaign_id="marker")
+    expect(False, "the chain is exhausted")
+except ProviderChainExhausted as exc:
+    body = llm_client.error_body_from(exc, exc.code, str(exc))
+
+expect(body["partial"]["partial"] is True,
+       "the attached partial carries its own `partial: true` marker")
+expect(body["partial"]["compliance"][0]["status"] == "violations",
+       "...and still carries the real verdict, unchanged by the marker")
+
+_ok_body = ChatTurnResult(campaign_id="x").to_dict()
+expect(_ok_body["partial"] is False,
+       "a complete turn says `partial: false` rather than omitting the key")
+expect("partial" in _ok_body,
+       "the marker is ALWAYS present, so it can never be ambiguously absent")
+expect(llm_client.mark_partial({"reply": "x"})["partial"] is True,
+       "mark_partial stamps an arbitrary turn body")
+_source_body = {"reply": "x", "partial": False}
+expect(llm_client.mark_partial(_source_body)["partial"] is True
+       and _source_body["partial"] is False,
+       "mark_partial copies rather than mutating the caller's dict")
+
+
+# ==========================================================================
+print("\n=== reset_chat_history clears the CHAT, never the speech transcript ===")
+# ==========================================================================
+
+_hist_dir = tmp / "resetname"
+_hist_dir.mkdir(parents=True, exist_ok=True)
+_store = ChatHistoryStore(_hist_dir / "chat_history.json",
+                          [{"role": "user", "content": "old"}])
+_store.clear()
+expect(_store.messages == [], "clear() empties the conversation")
+expect("speech transcript" in (ChatHistoryStore.clear.__doc__ or ""),
+       "clear()'s docstring says plainly what it does NOT touch")
+
+import inspect as _inspect
+_sig = _inspect.signature(llm_client.run_chat_turn)
+expect("reset_chat_history" in _sig.parameters,
+       "run_chat_turn takes the unambiguous name")
+expect("reset" in _sig.parameters,
+       "the old name is still ACCEPTED as a deprecated alias, so no caller breaks")
+expect(_sig.parameters["reset"].default is None,
+       "the alias defaults to None so 'not passed' is distinguishable from False")
+_doc = llm_client.run_chat_turn.__doc__ or ""
+expect("chat_history.json" in _doc and "speech transcript" in _doc,
+       "the docstring names the file it clears and the one it does not")
+
+# The alias really is an alias, and a conflict is refused rather than guessed.
+try:
+    llm_client.run_chat_turn("nope", "hi", campaigns_dir=tmp,
+                             reset_chat_history=True, reset=False)
+    expect(False, "conflicting reset flags are rejected")
+except InvalidRequest as exc:
+    expect("deprecated alias" in str(exc),
+           "conflicting reset/reset_chat_history is a 422, not a silent guess")
+except (CampaignNotFound, Exception) as exc:  # noqa: BLE001
+    expect(isinstance(exc, InvalidRequest),
+           f"the conflict is caught BEFORE the campaign is resolved (got {type(exc).__name__})")
+
+# The word "transcript" must not come back as a description of chat history.
+_reset_doc = SERVER_SOURCE.split("Request body (JSON)")[1].split("Success response")[0]
+expect("reset_chat_history" in _reset_doc,
+       "server.py's frozen-contract block documents the new field name")
+expect("faster-whisper" in _reset_doc,
+       "...and explicitly disclaims the speech transcript")
+expect("reset_chat_history=reset_chat_history" in SERVER_SOURCE,
+       "the endpoint passes the renamed field through")
+expect("DEPRECATED REQUEST FIELD" in SERVER_SOURCE,
+       "a turn that used the old name is told so in warnings[]")
+
+
+# ==========================================================================
+print("\n=== a new provider outcome cannot ship without an explanation ===")
+# ==========================================================================
+#
+# The failure mode being prevented: someone adds a sixth outcome and it renders
+# through `.get(outcome, outcome)` as a bare token, or worse inherits a
+# neighbour's sentence. The source-scanning check below sees only the call
+# sites it recognises; the constructor check sees all of them.
+
+expect(llm_client.PROVIDER_OUTCOMES
+       == set(llm_client.OUTCOME_REASONS) | {"answered"},
+       "the closed outcome set is DERIVED from OUTCOME_REASONS, not retyped")
+try:
+    llm_client.ProviderAttempt(provider="p", label="P", model="m",
+                               outcome="mysteriously_sad")
+    expect(False, "an unexplained outcome is rejected at construction")
+except ValueError as exc:
+    expect("is not one of" in str(exc),
+           "an outcome with no reason string CANNOT reach a response body")
+    expect("app.js" in str(exc),
+           "...and the error names the other place that needs updating")
+for _known in llm_client.PROVIDER_OUTCOMES:
+    expect(llm_client.ProviderAttempt(provider="p", label="P", model="m",
+                                      outcome=_known).outcome == _known,
+           f"the known outcome {_known!r} still constructs")
+
+
+# ==========================================================================
+print("\n=== retry notes and discovery notes cannot be confused ===")
+# ==========================================================================
+#
+# A live 503 was once reported to the user as a "MODEL DISCOVERY:" event
+# because the retry note was appended to model_notes. The test that caught it
+# asserted `model_notes == []` in a scenario with no discovery at all, which
+# only re-proves the one instance. This exercises BOTH kinds of note in ONE
+# turn, so contamination in either direction fails.
+
+RETRY_VOCAB = ("retrying in", "transient server error", "attempt 1 of")
+DISCOVERY_VOCAB = ("live catalogue", "could not list", "does not offer",
+                   "rejected", "keeping the default")
+
+
+def note_categories_are_clean(router, where):
+    """No note may use the other category's vocabulary. Direction-agnostic."""
+    for note in router.model_notes:
+        for word in RETRY_VOCAB:
+            expect(word not in note,
+                   f"{where}: a model-discovery note does not talk about "
+                   f"retries ({word!r})")
+    for note in router.retry_notes:
+        for word in DISCOVERY_VOCAB:
+            expect(word not in note,
+                   f"{where}: a retry note does not talk about model "
+                   f"discovery ({word!r})")
+
+
+class CatalogueClient(FakeClient):
+    """A client with a live /models catalogue that omits the tier's default."""
+
+    def __init__(self, script, ids, flaky_first=False):
+        super().__init__(script)
+        self.models = self
+        self._ids = list(ids)
+        self._flaky_first = flaky_first
+        self._served = 0
+
+    def list(self):
+        return [{"id": i} for i in self._ids]
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        if self._flaky_first and self._served == 0:
+            self._served += 1
+            raise Boom("upstream is overloaded, try again", status_code=503)
+        self._served += 1
+        return super().create(**kwargs)
+
+
+# Both events in one turn: the default id is absent from the catalogue (a
+# DISCOVERY event) and the first request 503s (a RETRY event).
+sess = FakeSession(tmp / "notecat", text_burned=True)
+clock = FakeClock()
+_groq = ALL_PROVIDERS[1]
+_cat = CatalogueClient(
+    [FakeResponse(FakeMessage(content="Answered on the retry."))],
+    ids=["llama-3.1-8b-instant", "openai/gpt-oss-20b"],
+    flaky_first=True,
+)
+_hist = ChatHistoryStore(sess.output_dir / "chat_history.json")
+llm_client.MODEL_RESOLVER.forget(_groq)
+eng = ChatEngine(sess, _hist, clients={"groq": _cat}, chain=[_groq],
+                 discover_models=True, sleep=clock)
+res = eng.run_turn("hello", campaign_id="notecat")
+
+expect(eng.router.model_notes and eng.router.retry_notes,
+       f"fixture produced BOTH kinds of note "
+       f"(discovery={len(eng.router.model_notes)}, retry={len(eng.router.retry_notes)})")
+note_categories_are_clean(eng.router, "both-events turn")
+_disc = [w for w in res.warnings if w.startswith("MODEL DISCOVERY:")]
+_retr = [w for w in res.warnings if w.startswith("PROVIDER RETRY:")]
+expect(len(_disc) == 1 and len(_retr) == 1,
+       f"each event is surfaced exactly once under its own label "
+       f"(discovery={len(_disc)}, retry={len(_retr)})")
+expect(all("retrying in" not in w for w in _disc),
+       "the MODEL DISCOVERY warning is not describing a retry")
+expect(all("catalogue" not in w for w in _retr),
+       "the PROVIDER RETRY warning is not describing model discovery")
+expect(res.model != _groq.model,
+       f"fixture: discovery really did substitute a model (got {res.model!r})")
+llm_client.MODEL_RESOLVER.forget(_groq)
+
+# Every warning prefix in use is one the contract knows about: a THIRD note
+# category added without a label of its own would land here.
+_prefixes = {w.split(":")[0] for w in res.warnings if w.split(":")[0].isupper()}
+expect(_prefixes <= {"MODEL DISCOVERY", "PROVIDER RETRY", "PROVIDER MISCONFIGURED",
+                     "PROVIDER UNAVAILABLE", "DEPRECATED REQUEST FIELD",
+                     "COMPLIANCE", "IMPORTANT", "NOTE", "GUARDRAIL"},
+       f"every uppercase warning label is a known category (got {sorted(_prefixes)})")
+
+# And the two lists are populated from two different places in the source, so
+# a future edit cannot quietly merge them back into one.
+expect(LLM_SOURCE.count("self.retry_notes.append") == 1
+       and "retrying in" in LLM_SOURCE,
+       "there is exactly one place a retry note is written")
+expect("retrying in" not in LLM_SOURCE.split("self.model_notes.append")[1][:400],
+       "and it is not the place model-discovery notes are written")
+
+
+# ==========================================================================
 print("\n=== annotating an error must never mask the error ===")
 # ==========================================================================
 
@@ -2478,7 +2878,11 @@ _r = ChatTurnResult(campaign_id="x")
 _r.tool_calls.append(ToolCallRecord(
     id="c1", name="update_captions", ok=False, mutating=True, clip_id="candidate_01"))
 _r.compliance.append(ComplianceEntry(
-    clip_id="candidate_01", status="clean", after_tool="update_captions"))
+    clip_id="candidate_01", status="clean", after_tool="update_captions",
+    # A clean/violations entry cannot be built without its report -- see the
+    # report/status coupling section below.
+    report={"clip": "candidate_01.mp4", "compliant": True, "summary": "ok",
+            "results": []}))
 _r.compliance[0].after_tool_ok = False
 _notice2 = llm_client.incomplete_turn_notice(_r)
 expect("reported FAILURE" in _notice2,

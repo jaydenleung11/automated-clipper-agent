@@ -12,7 +12,11 @@ cannot quietly turn a non-pass into a pass:
     hidden;
   * a missing report renders as UNVERIFIED, never as an empty (therefore
     clean-looking) table;
-  * an error body carrying `partial` still gets its compliance rendered;
+  * an error body carrying `partial` still gets its compliance rendered, and
+    the partial body's own `partial: true` is what says so;
+  * `compliance_complete: false` -- an edit executed with its verdict MISSING --
+    raises the alarm, and nothing else does: not an edit rejected before
+    dispatch, and not a body from an older server that lacks the field;
   * after_tool_ok=false is called out distinctly;
   * the Global Campaign Requirements checkboxes are never pre-ticked;
   * nothing anywhere posts, submits, uploads or schedules.
@@ -21,6 +25,7 @@ No ffmpeg is required. The fake mp4 fixture is not decodable on purpose, so
 the compliance path exercised is the honest "could not be probed -> FAIL" one;
 the point under test is the rendering, which is pass-through either way.
 """
+import dataclasses
 import json
 import re
 import sys
@@ -210,6 +215,7 @@ for label in list(dashboard.ENTRY_STATUS_LABELS.values()) + [
     dashboard.PARTIAL_NOTICE,
     dashboard.UNVERIFIED_NOTICE,
     dashboard.PROSE_DISCLAIMER,
+    dashboard.COMPLIANCE_INCOMPLETE_NOTICE,
 ]:
     expect(label in STATIC_JS, f"app.js carries the same wording: {label[:52]!r}")
 
@@ -223,17 +229,80 @@ expect(
     "app.js never parses `reply` for state",
 )
 
+
+# ==========================================================================
+print("\n=== the request/response contract app.js is actually coded against ===")
+# ==========================================================================
+#
+# "is this shape gone from the code?" has to be asked of the CODE. app.js
+# documents the old shapes in comments on purpose -- so a future reader knows
+# why they went -- and matching those comments would let this section pass while
+# the real call site still sends the old field.
+
+JS_CODE = re.sub(r"/\*.*?\*/", "", STATIC_JS, flags=re.S)
+JS_CODE = "\n".join(
+    line for line in JS_CODE.splitlines() if not line.strip().startswith("//")
+)
+# A canary on the stripping itself, deliberately naming things NOT under test
+# here -- so a failure below is a real one and not "the regex ate the file".
+expect("function renderReport" in JS_CODE and "OUTCOME_REASONS" in JS_CODE,
+       "comment-stripping left the actual code intact")
+
+expect("reset_chat_history:" in JS_CODE,
+       "app.js sends `reset_chat_history`, the current field name")
+expect(re.search(r"\breset:\s", JS_CODE) is None,
+       "app.js does NOT send the deprecated `reset` alias, which would put a "
+       "DEPRECATED REQUEST FIELD warning in warnings[] on every single turn")
+expect('"#chat-reset-history"' in JS_CODE,
+       "app.js reads the renamed checkbox id")
+expect('"#chat-reset"' not in JS_CODE,
+       "the old '#chat-reset' selector is gone, so the box cannot silently "
+       "stop being read")
+
+expect("body.compliance_complete === false" in JS_CODE,
+       "the alarm is read from `compliance_complete`, strictly === false")
+expect(re.search(r"tool_calls[^\n]*mutating", JS_CODE) is None,
+       "the old client-side correlation of compliance[] against "
+       "tool_calls[].mutating is gone from the code -- the response answers it "
+       "directly")
+expect("body.partial === true" in JS_CODE,
+       "a partial body is recognised from its OWN `partial: true`, so the "
+       "warning survives the body being cached or replayed out of context")
+
+sidebar_html = dashboard._chat_sidebar_html(CAMPAIGN_ID)
+expect('id="chat-reset-history"' in sidebar_html,
+       "the sidebar checkbox is id='chat-reset-history'")
+expect('id="chat-reset"' not in sidebar_html, "the old checkbox id is gone")
+expect("Clear chat history" in sidebar_html,
+       "the checkbox says it clears CHAT HISTORY")
+expect("transcript" not in sidebar_html.lower().replace("speech transcripts", ""),
+       "the checkbox never calls it a 'transcript' -- that word means the "
+       "faster-whisper SPEECH transcript everywhere else, and nothing here "
+       "can delete one")
+expect("speech transcript" in sidebar_html.lower(),
+       "the checkbox says out loud that speech transcripts are NOT touched")
+
+
 # The provider-chain outcomes are a closed set owned by llm_client. The UI keeps
 # a JS copy of the wording, so derive the check from the real dict rather than a
 # hand-written list: a sixth outcome then fails HERE, loudly, instead of being
 # silently given some other outcome's explanation. That is exactly how the
 # "skipped over a transient 5xx" case came to be described as a quota or key
 # problem.
+#
+# This used to degrade to a printed SKIP if llm_client would not import, which
+# turned the one check standing between "a new outcome" and "the wrong
+# explanation" into something an unrelated ImportError could switch off
+# silently, with the suite still exiting 0. llm_client has no optional
+# third-party imports at module scope, so failing to import it is a real
+# failure and is now reported as one.
 try:
     from clipper import llm_client
-except Exception as exc:  # noqa: BLE001 - llm_client is owned by another agent
+except Exception as exc:  # noqa: BLE001 - reported, never skipped
     llm_client = None
-    print(f"SKIP outcome parity: clipper.llm_client did not import ({exc})")
+    expect(False,
+           f"clipper.llm_client imports, so the outcome-parity check really "
+           f"runs (got {type(exc).__name__}: {exc})")
 
 if llm_client is not None:
     js_reasons = dict(
@@ -258,6 +327,92 @@ if llm_client is not None:
         "upstream_unavailable" in llm_client.OUTCOME_REASONS,
         "the 5xx outcome is still part of the contract's closed set",
     )
+
+
+# ==========================================================================
+print("\n=== {status, report} cannot disagree on the live-refresh path ===")
+# ==========================================================================
+#
+# clip_state_json feeds the SAME renderComplianceEntry() as the chat contract's
+# compliance[], so it has to carry the same enforced coupling: clean/violations
+# ALWAYS has a report, unverified NEVER does. The dashboard builds the pair
+# through llm_client.ComplianceEntry, which refuses both halves of the
+# disagreement -- these check the refusal is real, and that dashboard.py has not
+# kept a second, unpoliced copy of the fields beside it.
+
+if llm_client is not None:
+    try:
+        llm_client.ComplianceEntry(
+            clip_id="candidate_01", status="violations",
+            violations=["Required on-screen text"], report=None,
+        )
+        expect(False, "a 'violations' verdict with a null report is refused")
+    except ValueError as exc:
+        expect("requires a report" in str(exc),
+               "a 'violations' verdict with a null report is unconstructible")
+    try:
+        llm_client.ComplianceEntry(
+            clip_id="candidate_01", status="unverified",
+            report={"compliant": True, "results": []},
+        )
+        expect(False, "an 'unverified' verdict carrying a report is refused")
+    except ValueError as exc:
+        expect("cannot carry a report" in str(exc),
+               "an 'unverified' verdict carrying a report is unconstructible")
+
+    clipview_fields = {f.name for f in dataclasses.fields(dashboard.ClipView)}
+    expect("compliance" in clipview_fields,
+           "ClipView holds the ComplianceEntry itself")
+    expect("report" not in clipview_fields and "violations" not in clipview_fields,
+           f"ClipView keeps NO second copy of report/violations beside the "
+           f"entry -- they are derived, so they cannot be set out of step "
+           f"({sorted(clipview_fields)})")
+
+    # A check that reports success but hands back no report is a real
+    # possibility (ToolResult.compliance is Optional). It must read as unknown.
+    from clipper.tools import ToolResult as _TR
+    degraded = dashboard._compliance_entry(
+        _TR(ok=True, tool="check_requirement_compliance", message="fine",
+            clip_id="candidate_01", compliance=None),
+        "candidate_01",
+    )
+    expect(degraded.status == "unverified" and degraded.report is None,
+           f"an ok check with no report degrades to UNVERIFIED, never to clean "
+           f"({degraded.status})")
+
+    failed = dashboard._compliance_entry(
+        _TR(ok=False, tool="check_requirement_compliance",
+            message="candidate_02 has not been rendered yet",
+            clip_id="candidate_02", compliance=None),
+        "candidate_02",
+    )
+    expect(failed.status == "unverified" and failed.after_tool_ok is False,
+           "a failed check is unverified and says the tool failed")
+    expect("has not been rendered yet" in (failed.error or ""),
+           f"the real reason survives instead of a generic one ({failed.error!r})")
+
+    # The constructor is the first defence, but __post_init__ runs once -- an
+    # entry can still be MUTATED afterwards, and the payload is a plain dict
+    # that a later edit could reassemble by hand. So clip_state_json re-checks
+    # at the door. Prove that guard really fires rather than trusting it.
+    _real_build = dashboard.build_campaign_view
+
+    def _broken_build(campaign_dir, *, clip_ids=None):
+        view = _real_build(campaign_dir, clip_ids=clip_ids)
+        view.clips[0].compliance.report = None  # 'violations' with no evidence
+        return view
+
+    dashboard.build_campaign_view = _broken_build
+    try:
+        dashboard.clip_state_json(CAMPAIGN_ID, "candidate_01")
+        expect(False, "clip_state_json refuses to emit a 'violations' status "
+                      "with a null report")
+    except RuntimeError as exc:
+        expect("contradicts it" in str(exc),
+               f"clip_state_json refuses to emit a 'violations' status with a "
+               f"null report ({exc})")
+    finally:
+        dashboard.build_campaign_view = _real_build
 
 
 # ==========================================================================
@@ -449,6 +604,28 @@ if client is not None:
     expect(payload["status"] in {"clean", "violations", "unverified"},
            f"status uses the contract's closed set ({payload['status']})")
 
+    # The coupling, over HTTP, on both a rendered and an unrendered clip.
+    r2 = client.get(f"/ui/api/campaigns/{CAMPAIGN_ID}/clips/candidate_02")
+    expect(r2.status_code == 200, f"the clip state API is 200 for an unrendered clip ({r2.status_code})")
+    unrendered = r2.json()
+    expect(unrendered["status"] == "unverified" and unrendered["report"] is None,
+           f"an unrendered clip is UNVERIFIED with a null report, never clean "
+           f"({unrendered['status']}, report={unrendered['report'] is not None})")
+    expect(unrendered["after_tool_ok"] is False,
+           "the API says the check itself did not succeed")
+    expect("has not been rendered yet" in (unrendered.get("error") or "")
+           or "has not been rendered yet" in (unrendered.get("message") or ""),
+           f"the API says WHY it could not be checked ({unrendered.get('error')!r})")
+    for name, got in [("candidate_01", payload), ("candidate_02", unrendered)]:
+        expect((got["report"] is None) == (got["status"] == "unverified"),
+               f"{name}: report==null iff status=='unverified' -- the badge and "
+               f"its detail block cannot disagree ({got['status']}, "
+               f"report={got['report'] is not None})")
+    expect(payload["report"] is not None and payload["status"] != "unverified",
+           f"a clip that WAS checked carries its report ({payload['status']})")
+    expect(not (payload["status"] == "violations" and payload["report"] is None),
+           "the API can never emit a 'violations' status with a null report")
+
     r = client.post(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/mark",
                     data={"mark": "approved", "note": "watched it, looks right"},
                     follow_redirects=False)
@@ -554,23 +731,88 @@ out.weirdStatus = serialize(renderComplianceEntry({
 var turns = makeNode("div");
 var root = {dataset: {campaignId: "acme", clipId: ""},
             querySelector: function () { return null; }};
-renderError(root, turns, 503, {
-  error: {code: "provider_chain_exhausted", message: "every tier was spent"},
-  partial: {
+// The attached body self-identifies with `partial: true`, exactly as the
+// contract says a real one does.
+var PARTIAL_BODY = {
     campaign_id: "acme", reply: "I turned the captions off.",
     tool_calls: [{name: "update_captions", ok: true, mutating: true,
                   clip_id: "candidate_01", message: "captions off", warnings: []}],
     compliance: [{clip_id: "candidate_01", status: "violations",
                   after_tool: "update_captions", after_tool_ok: true,
                   violations: ["Required on-screen text"], report: fullReport}],
-    clips_changed: ["candidate_01"], warnings: []}});
+    clips_changed: ["candidate_01"], warnings: [],
+    compliance_ran: true, edits_executed: 1, compliance_complete: true,
+    partial: true};
+renderError(root, turns, 503, {
+  error: {code: "provider_chain_exhausted", message: "every tier was spent"},
+  partial: PARTIAL_BODY});
 out.partial = serialize(turns);
+
+// The same body on its own, with no error around it -- cached, logged, or
+// replayed. It must still announce that its turn did not finish.
+var detached = makeNode("div");
+renderTurnBody(detached, PARTIAL_BODY);
+out.partialDetached = serialize(detached);
+
+// An older server's partial body, with no self-identifying field. The context
+// has to speak for it, or the warning is simply lost.
+var legacyTurns = makeNode("div");
+renderError(root, legacyTurns, 503, {
+  error: {code: "provider_chain_exhausted", message: "spent"},
+  partial: {campaign_id: "acme", reply: "", tool_calls: [], compliance: [],
+            clips_changed: [], warnings: []}});
+out.partialLegacy = serialize(legacyTurns);
+
+// An ordinary 200 carries partial:false and must say nothing about partials.
+var ok200 = makeNode("div");
+renderTurnBody(ok200, {reply: "all done", compliance: [], warnings: [],
+  tool_calls: [], clips_changed: [], compliance_ran: false,
+  edits_executed: 0, compliance_complete: true, partial: false});
+out.ok200 = serialize(ok200);
+
+/* ---- the alarm: an edit EXECUTED and its verdict is missing -------------- */
 
 var box = makeNode("div");
 renderTurnBody(box, {reply: "all done", compliance: [], warnings: [],
   tool_calls: [{name: "recut", ok: true, mutating: true, clip_id: "candidate_01",
-                message: "recut", warnings: []}]});
+                message: "recut", warnings: []}],
+  clips_changed: ["candidate_01"], compliance_ran: false, edits_executed: 1,
+  compliance_complete: false, partial: false});
 out.noVerdict = serialize(box);
+
+// A mutating tool REJECTED before dispatch: malformed arguments, so no clip was
+// ever touched. edits_executed is 0 and there is correctly nothing to check.
+// The old correlation fired here, which is a false alarm on the one banner
+// that has to mean something.
+var rejected = makeNode("div");
+renderTurnBody(rejected, {reply: "I could not parse that.", compliance: [],
+  warnings: [],
+  tool_calls: [{name: "recut", ok: false, mutating: true, clip_id: "",
+                message: "", error: "arguments were not valid JSON",
+                warnings: []}],
+  clips_changed: [], compliance_ran: false, edits_executed: 0,
+  compliance_complete: true, partial: false});
+out.rejectedBeforeDispatch = serialize(rejected);
+
+// A body from a server that predates the fields, with a mutating call in it.
+// `undefined === false` is false, so the alarm must stay off rather than fire
+// on every turn.
+var legacy = makeNode("div");
+renderTurnBody(legacy, {reply: "done", compliance: [], warnings: [],
+  tool_calls: [{name: "recut", ok: true, mutating: true, clip_id: "candidate_01",
+                message: "recut", warnings: []}]});
+out.legacyNoFields = serialize(legacy);
+
+// Two edits, one verdict. compliance[] is non-empty, so the old `else if`
+// could not see this at all.
+var shortfall = makeNode("div");
+renderTurnBody(shortfall, {reply: "done both", warnings: [], clips_changed: [],
+  tool_calls: [], compliance_ran: true, edits_executed: 2,
+  compliance_complete: false, partial: false,
+  compliance: [{clip_id: "candidate_01", status: "violations",
+                after_tool: "update_captions", after_tool_ok: true,
+                violations: ["Required on-screen text"], report: fullReport}]});
+out.shortfall = serialize(shortfall);
 
 function provider(body) {
   var node = makeNode("div");
@@ -654,14 +896,56 @@ console.log(JSON.stringify(out));
 
         expect(dashboard.PARTIAL_NOTICE in js["partial"],
                "JS: a 503 carrying `partial` says the edits landed anyway")
+        expect(js["partial"].count(dashboard.PARTIAL_NOTICE) == 1,
+               f"JS: the partial notice is rendered exactly once, not doubled by "
+               f"the body and its error both claiming it "
+               f"({js['partial'].count(dashboard.PARTIAL_NOTICE)})")
         expect("provider_chain_exhausted" in js["partial"], "JS: the error code is shown")
         expect("st-fail" in js["partial"] and "Required on-screen text" in js["partial"],
                "JS: partial.compliance is rendered exactly as on a 200")
         expect(dashboard.MANUAL_LEGEND in js["partial"],
                "JS: the partial path gets the same MANUAL legend")
 
+        # ---- `partial: true` travels INSIDE the body ----------------------
+        expect(dashboard.PARTIAL_NOTICE in js["partialDetached"],
+               "JS: a partial body renders its own warning with no error around "
+               "it -- cached, logged or replayed, it still says the turn failed")
+        expect("st-fail" in js["partialDetached"],
+               "JS: a detached partial body still gets its verdicts rendered")
+        expect(js["partialLegacy"].count(dashboard.PARTIAL_NOTICE) == 1,
+               f"JS: a partial body with no `partial` field still gets the "
+               f"warning from context, exactly once "
+               f"({js['partialLegacy'].count(dashboard.PARTIAL_NOTICE)})")
+        expect(dashboard.PARTIAL_NOTICE not in js["ok200"],
+               "JS: an ordinary 200 (partial:false) never claims to be partial")
+
+        # ---- the alarm fires on compliance_complete === false, and only there
+        expect(dashboard.COMPLIANCE_INCOMPLETE_NOTICE in js["noVerdict"],
+               "JS: compliance_complete=false raises the alarm")
         expect("not as a pass" in js["noVerdict"],
-               "JS: a mutating edit with no verdict is called unchecked, not clean")
+               "JS: an executed edit with no verdict is called unchecked, not clean")
+        expect("banner-danger" in js["noVerdict"],
+               "JS: the missing-verdict alarm is shown loudly, not as a soft warning")
+        expect("1 edit(s) executed, 0 verdict(s) returned" in js["noVerdict"],
+               f"JS: the alarm quotes the counts it is based on ({js['noVerdict'][-160:]!r})")
+
+        expect(dashboard.COMPLIANCE_INCOMPLETE_NOTICE not in js["rejectedBeforeDispatch"],
+               "JS: a mutating call REJECTED before dispatch (edits_executed=0) "
+               "is not an alarm -- no clip was touched, so nothing is unchecked")
+        expect("arguments were not valid JSON" in js["rejectedBeforeDispatch"],
+               "JS: the rejected call is still reported, just not as a missing verdict")
+
+        expect(dashboard.COMPLIANCE_INCOMPLETE_NOTICE not in js["legacyNoFields"],
+               "JS: a body with no compliance_complete field does NOT false-positive "
+               "(undefined === false is false, deliberately)")
+
+        expect(dashboard.COMPLIANCE_INCOMPLETE_NOTICE in js["shortfall"],
+               "JS: two edits and one verdict is still an alarm, even though "
+               "compliance[] is non-empty")
+        expect("Required on-screen text" in js["shortfall"],
+               "JS: the verdict that DID come back is still rendered alongside it")
+        expect("2 edit(s) executed, 1 verdict(s) returned" in js["shortfall"],
+               "JS: the shortfall is quantified")
 
         expect("FALLBACK" in js["fallback"] and "Groq" in js["fallback"]
                and "llama-3.3-70b-versatile" in js["fallback"],

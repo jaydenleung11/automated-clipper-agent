@@ -22,11 +22,21 @@ Request body (JSON)
 -------------------
     {
       "message": "make candidate_01 a bit tighter",   # required, non-empty
-      "reset":   false                                 # optional, default false
-                                                       # true clears this
-                                                       # campaign's transcript
-                                                       # before the turn
+      "reset_chat_history": false                      # optional, default false
     }
+
+`reset_chat_history: true` clears THIS CAMPAIGN'S CONVERSATION -- the
+`chat_history.json` written by `ChatHistoryStore` -- before the turn runs. It
+does not touch clips, renders, `clip_state.json`, or the cached faster-whisper
+SPEECH transcript. Nothing in this endpoint can delete a speech transcript.
+
+    DEPRECATED: this field was called `reset`, and was documented as clearing
+    "this campaign's transcript" -- and "transcript" means the faster-whisper
+    speech transcript everywhere else in this codebase. `reset` is still
+    accepted as an alias so no client breaks mid-rename, and a turn that uses
+    it comes back with a deprecation line in `warnings[]`. Sending both with
+    conflicting values is a 422 rather than a guess: resolving that guess wrong
+    silently destroys a conversation.
 
 Success response -- 200 (JSON)
 ------------------------------
@@ -78,7 +88,13 @@ Success response -- 200 (JSON)
           "detail":   "",
           "attempts": 1
         }
-      ]
+      ],
+
+      # --- added after the dashboard build; nothing above changed ----------
+      "compliance_ran":      false,
+      "edits_executed":      0,
+      "compliance_complete": true,
+      "partial":             false
     }
 
 Notes the dashboard must rely on:
@@ -88,7 +104,23 @@ Notes the dashboard must rely on:
   yourself; do not let the model's prose stand in for it.
 * `status` is a closed set: exactly `clean`, `violations`, or `unverified`.
   `unverified` means the check could not run -- treat it as "unknown", never
-  as a pass. An empty `compliance[]` means no clip was modified this turn.
+  as a pass.
+* `report` and `status` are formally coupled and the coupling is enforced when
+  the entry is constructed, so these two are not merely unlikely, they cannot
+  be built: `clean`/`violations` ALWAYS carries a `report`; `unverified` NEVER
+  does (it carries `error` instead). A badge and its detail block therefore
+  cannot disagree. Render `report == null` as "unverified", not as "empty".
+* Do NOT infer "was the guardrail run?" by correlating `compliance[]` against
+  `tool_calls[].mutating` -- the response answers it directly:
+    - `compliance_ran`      the Python check produced at least one verdict.
+    - `edits_executed`      mutating tool calls that actually executed. Calls
+                            rejected before dispatch (bad JSON arguments,
+                            unknown tool) never touched a clip and are not
+                            counted.
+    - `compliance_complete` false means an edit ran and its verdict is MISSING.
+                            That is an alarm state; show it loudly. An empty
+                            `compliance[]` with `edits_executed: 0` is the
+                            ordinary "no clip was modified" case and is clean.
 * Entries are chronological. If one clip is edited twice in a turn it appears
   twice; the **last** entry for a clip is its current state.
 * `violations` being non-empty is a flag, not a block. The edit happened and
@@ -136,8 +168,15 @@ provider chain; `error` itself is unchanged):
 
     {
       "error":   {"code": "provider_chain_exhausted", "message": "..."},
-      "partial": { ...a full ChatTurnResult body... }
+      "partial": { ...a full ChatTurnResult body, with "partial": true... }
     }
+
+The attached body is shape-identical to a 200 except for one field: it carries
+`"partial": true` inside itself, where a 200 body always carries
+`"partial": false`. The field is always present on both, so it is safe to
+branch on and impossible to be ambiguously absent. This matters once a body is
+detached from the error that carried it -- cached, logged, replayed, forwarded
+-- because at that point nothing else in it says the turn did not finish.
 
 `partial` appears when a turn failed AFTER it had already executed tool calls
 -- typically an edit that rendered on the first round-trip, followed by the
@@ -316,16 +355,39 @@ async def chat(campaign_id: str, request: Request) -> Any:
             422, "invalid_request", "'message' is required and must be a non-empty string."
         )
 
-    reset = body.get("reset", False)
-    if not isinstance(reset, bool):
+    # `reset_chat_history` is the field; `reset` is its deprecated alias, kept
+    # accepted so an older client does not break mid-rename. Both are read, both
+    # are type-checked, and a disagreement between them is refused rather than
+    # resolved -- guessing wrong here silently destroys a conversation.
+    reset_chat_history = body.get("reset_chat_history", False)
+    if not isinstance(reset_chat_history, bool):
+        return _error(
+            422, "invalid_request", "'reset_chat_history' must be a boolean."
+        )
+
+    legacy_reset = body.get("reset", None)
+    if legacy_reset is not None and not isinstance(legacy_reset, bool):
         return _error(422, "invalid_request", "'reset' must be a boolean.")
+    if (
+        legacy_reset is not None
+        and "reset_chat_history" in body
+        and legacy_reset != reset_chat_history
+    ):
+        return _error(
+            422,
+            "invalid_request",
+            "'reset' and 'reset_chat_history' disagree. 'reset' is the "
+            "deprecated alias of 'reset_chat_history'; send only "
+            "'reset_chat_history'.",
+        )
 
     try:
         result = run_chat_turn(
             campaign_id,
             message,
             campaigns_dir=DEFAULT_CAMPAIGNS_DIR,
-            reset=reset,
+            reset_chat_history=reset_chat_history,
+            reset=legacy_reset,
         )
     except ChatError as exc:
         return _error_from(exc, exc.status_code, exc.code, str(exc))
@@ -335,6 +397,16 @@ async def chat(campaign_id: str, request: Request) -> Any:
             500,
             "internal_error",
             f"Unexpected {type(exc).__name__} while handling the turn: {exc}",
+        )
+
+    if legacy_reset is not None:
+        # Visible, not silent: a deprecated field that keeps working forever
+        # without ever saying so is how a rename never finishes.
+        result.warnings.append(
+            "DEPRECATED REQUEST FIELD: 'reset' has been renamed to "
+            "'reset_chat_history' -- it clears this campaign's CHAT HISTORY, "
+            "never the faster-whisper speech transcript. 'reset' still works "
+            "but will not forever."
         )
 
     # `run_turn` already swept this (ChatTurnResult.redact_in_place), so every
