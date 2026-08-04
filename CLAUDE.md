@@ -23,9 +23,16 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `clipper/cli.py` — CLI entrypoint (`clipper.py` at root is the shim)
 - `clipper/report.py` — the single `candidates.json` reader/writer pair
 - `clipper/llm_client.py` — LLM provider fallback chain (see below)
+- `clipper/server.py` — FastAPI app. Its module docstring is the AUTHORITATIVE
+  frozen `/chat/{campaign_id}` contract; read it before changing any response shape
+- `clipper/dashboard.py` — the `/ui` router: campaign list, workspace, compare view
+- `clipper/webui/` — `templates/` (`string.Template`, not Jinja) + `static/`
+- `clipper/polish.py` — the Higgsfield manifest hand-off (built, parked on credits)
 - `tests/` — standalone executable test scripts (NOT pytest; see Known gaps)
 - `config/` — `global_requirements.yaml`, `higgsfield.yaml`
 - `docs/higgsfield-protocol.md` — MCP hand-off design
+- `DESIGN-NOTES.md` — the dashboard's visual direction, tokens and the reasoning
+  behind them. Read before restyling anything in `webui/`
 
 ### The six chat-facing tools (`clipper/tools.py`)
 `open_campaign`, `recut`, `list_alternate_moments`, `update_captions`,

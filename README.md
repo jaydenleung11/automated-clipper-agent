@@ -18,22 +18,33 @@ Your review and manual submission is always the final step.
 
 ## Status
 
-Phase 1 of the build: **scaffold, brief parser, and candidate generator.**
+The render stage, the chat refinement loop and the web dashboard are all built.
 
 | Stage | Status |
 |---|---|
 | `brief.md` parsing + validation | done |
 | Scene / audio-energy / transcript analysis | done |
 | Candidate segment selection + ranking | done |
-| Final render: aspect-ratio crop, burned captions, required audio | done, smoke-tested end to end |
-| Quality gate: blur / loudness / clipping / black frames | done, smoke-tested end to end |
-| Deterministic REQUIRED-element compliance check | done (tested with injected media info) |
+| Final render: aspect-ratio crop, burned captions, required audio | done |
+| Quality gate: blur / loudness / clipping / black frames | done |
+| Deterministic REQUIRED-element compliance check | done |
 | Per-clip README with copy-paste captions | done |
-| Higgsfield handoff: eligibility, manifest, result verification, usage log | done |
-| Higgsfield MCP calls themselves | **blocked — no connector available** |
-| Chat layer step 1: backend tool functions | done, driven end to end |
-| Chat layer step 2: `llm_client.py` + `/chat/{campaign_id}` | not started |
-| Chat layer step 3: side-by-side player + chat UI | not started |
+| Chat layer 1: backend tool functions | done |
+| Chat layer 2: `llm_client.py` + `/chat/{campaign_id}` | done |
+| Chat layer 3: web dashboard, review UI, chat panel | done |
+| Candidate comparison view + signal documentation | done |
+| Higgsfield hand-off: manifest, verification, usage log | done, **never actually run** |
+
+Known gaps, stated plainly rather than buried:
+
+| Gap | Why |
+|---|---|
+| Qwen/DashScope tier is **parked** | its key is US-region-scoped *and* that account's free quota is spent. One `enabled=False` re-enables it. Its guardrail behaviour has never been verified. |
+| Higgsfield has **never made a real call** | account is on the free plan with 10 credits. The hand-off is built and unit-tested; nothing has gone through it. |
+| Validated against **TTS speech, not a real recording** | a synthetic pass found a real caption bug, but TTS has no accents, overlap or background noise. |
+
+`campaigns/_example_filled_brief/` holds a filled-in `brief.md` for reference
+(underscore prefix means `run-all` skips it).
 
 Output per campaign is now `output/clips/candidate_NN.mp4` plus a
 `candidate_NN_README.md` beside each one, and a `candidates.md` run report.
@@ -210,13 +221,64 @@ edit, never as something a model self-reports.
 
 A run exits `6` when any rendered clip violates a REQUIRED element.
 
+## Web dashboard
+
+```bash
+python -m clipper.server        # binds 127.0.0.1:8756
+```
+
+Then open <http://127.0.0.1:8756/ui/campaigns>. Localhost only, no auth — it is
+a local tool.
+
+- **Campaign list** — every campaign with its compliance rollup. This is the
+  only page that rolls compliance up, deliberately: a compact badge in the
+  sidebar would have to summarise, and summarising is what turns MANUAL into
+  something that looks like a pass.
+- **Workspace** — refine-by-chat as the main panel, with the compliance verdict
+  pinned beside it. The verdict is never behind a tab and never collapsed.
+- **Compare candidates** — every candidate ranked by score with its full signal
+  breakdown, and a glossary explaining what each signal actually measures, read
+  off the scoring code rather than paraphrased. It is a ranked comparison, not
+  a decision tree: scoring is a flat weighted sum, and nothing is eliminated in
+  rounds.
+
+Nothing in the UI posts, submits, uploads or schedules — there is no such
+control, not even a disabled one. Approve/reject writes a local
+`review_marks.json` for your own tracking only.
+
+Visual direction and the reasoning behind it are in [DESIGN-NOTES.md](DESIGN-NOTES.md).
+
+## LLM provider chain
+
+The chat loop tries providers in order and falls through, so one exhausted free
+tier does not end the session. All of them speak the OpenAI-compatible API via
+the `openai` package.
+
+Active order: **Groq → OpenRouter → Gemini → Ollama Cloud.** Qwen/DashScope is
+first in the list but parked behind `enabled=False`.
+
+Keys live in `.env` (gitignored; copy `.env.example`). A tier with no key is
+skipped before any request. Fallover happens on quota/rate-limit immediately,
+and on a 5xx only after three retries with backoff — an overloaded provider is
+not an exhausted one. When a non-primary tier answers, the reply says so; a
+silent downgrade is not possible.
+
+Model ids are discovered from each provider's `/models` at runtime rather than
+hardcoded. That is not premature: a hand-copied Gemini id turned out not to
+exist, and discovery corrected it live.
+
+**The compliance check runs in Python after every edit regardless of which
+model is talking.** The model can make a change that breaks a REQUIRED element
+if you insist; it cannot make the verdict say otherwise.
+
 ## Chat refinement tools
 
 [tools.py](clipper/tools.py) exposes the six functions the chat model may call:
 `recut`, `list_alternate_moments`, `update_captions`, `update_audio`,
-`adjust_pacing`, `check_requirement_compliance`. Anthropic tool schemas live in
-the same file as `TOOL_SCHEMAS`, so the declarations cannot drift from the
-implementations.
+`adjust_pacing`, `check_requirement_compliance`. The schemas live in the same
+file as `TOOL_SCHEMAS`, so the declarations cannot drift from the
+implementations, and `llm_client.py` translates them into OpenAI-style function
+schemas at import time rather than keeping a second hand-maintained copy.
 
 Three properties hold for every mutating tool:
 
@@ -261,7 +323,18 @@ python tests/test_e2e.py
 python tests/test_polish.py
 python tests/test_render.py
 python tests/test_tools.py
+python tests/test_llm_client.py     # provider chain, tool dispatch, the chat contract
+python tests/test_dashboard.py      # the UI's honesty properties; needs `node` on PATH
 ```
+
+Standalone scripts with a hand-rolled `expect()`, asserting via exit code —
+**not pytest**, despite pytest being present in the environment. Roughly 1,400
+assertions in total.
+
+`test_dashboard.py` shells out to `node` to run the real `app.js` headlessly
+against a stub DOM. That is how the client-side rules are enforced: MANUAL is
+never styled as a pass, an unknown status never becomes PASS, and a 502/503
+carrying `partial` still renders its verdicts.
 
 These run without ffmpeg or any media. The candidate generator is driven with
 synthetic signals containing planted highlights; the compliance checker takes an
