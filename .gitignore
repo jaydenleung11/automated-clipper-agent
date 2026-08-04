@@ -17,3 +17,9 @@ __pycache__/
 *.pyc
 .claude/worktrees/
 node_modules/
+
+# Cloned third-party design skills (taste-skill, impeccable, ui-ux-pro-max).
+# Reference material, not our code: ~3.5k files, each with its own upstream
+# repo and licence. Re-clone with the commands in DESIGN-NOTES.md rather than
+# vendoring them into this history.
+.claude/skills/
