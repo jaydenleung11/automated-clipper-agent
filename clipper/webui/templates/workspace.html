@@ -1,0 +1,38 @@
+<!-- The campaign / clip workspace: chat is the primary panel, everything else
+     lives in the context column beside it.
+
+     NOTE FOR EDITORS: never write a placeholder name in this comment.
+     string.Template substitutes inside an HTML comment exactly as it does
+     inside markup, so naming one here silently duplicates that entire panel
+     into the comment - which puts a stale, unmaintained copy of live
+     compliance markup in the page AHEAD of the real one. That happened once
+     already; the panels below are described in words for that reason.
+
+     Two structural rules, both load-bearing rather than cosmetic:
+
+     * the pinned slot sits ABOVE the tab strip and is never tabbed. Anything
+       that can carry a FAIL, MANUAL or UNVERIFIED state goes there - the
+       compliance panel above all - so no failing element can be hidden by
+       switching tab.
+     * every panel in the panels slot is server-rendered into this same
+       response. Tab switching is a class swap in the browser, never a fetch,
+       so a verdict is never re-rendered client-side from anything but what
+       the server sent.
+
+     The context column is ONE slot, filled by _context_column_html(). That is
+     deliberate: a `?fragment=1` request returns exactly that same string and
+     nothing else, so the fragment cannot be a second rendering that drifts
+     from this one. The chat column is never part of a fragment - it is what
+     survives a swap, which is how the provider banner stays mounted.
+-->
+<div class="workspace ${workspace_class}">
+
+  <section class="chat-col">
+${chat}
+  </section>
+
+  <section class="context-col">
+${context}
+  </section>
+
+</div>

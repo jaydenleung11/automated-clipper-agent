@@ -20,6 +20,20 @@ faster-whisper>=1.2.1
 # --- Config parsing ---------------------------------------------------------
 PyYAML>=6.0
 
+# --- Chat refinement loop ---------------------------------------------------
+# One OpenAI-compatible client for every tier of the provider fallback chain
+# (Qwen/DashScope -> Groq -> OpenRouter -> Gemini -> Ollama Cloud), each just a
+# different base_url. NOT the `anthropic` package and NOT the native
+# `google-genai` SDK -- see "Stack decisions" in CLAUDE.md.
+openai>=1.60
+# Reads the chain's keys out of .env (gitignored): DASHSCOPE_API_KEY,
+# GROQ_API_KEY, OPENROUTER_API_KEY, GOOGLE_API_KEY, OLLAMA_API_KEY.
+python-dotenv>=1.0
+
+# --- Local chat API ---------------------------------------------------------
+fastapi>=0.115            # POST /chat/{campaign_id}, localhost only, no auth
+uvicorn[standard]>=0.30   # ASGI server; bound to 127.0.0.1
+
 # NOTE ON ffmpeg-python:
 # Deliberately NOT used. It is effectively unmaintained (last release 2019) and
 # swallows ffmpeg's stderr, which makes "why did this cut fail" nearly

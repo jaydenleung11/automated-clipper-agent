@@ -1,7 +1,25 @@
 .env
 .env.*
 !.env.example
+
+# Per-campaign chat transcripts. No key material rides in these, but they hold
+# the user's verbatim messages — keep them out of commits.
+chat_history.json
+**/output/chat_history.json
+
+# Real campaigns: user-supplied source footage and everything rendered from it.
+# The two underscore-prefixed fixtures stay tracked; nothing else under
+# campaigns/ belongs in git — it is the user's own media, often large.
+campaigns/*
+!campaigns/_template/
+!campaigns/_example_filled_brief/
 __pycache__/
 *.pyc
 .claude/worktrees/
 node_modules/
+
+# Cloned third-party design skills (taste-skill, impeccable, ui-ux-pro-max).
+# Reference material, not our code: ~3.5k files, each with its own upstream
+# repo and licence. Re-clone with the commands in DESIGN-NOTES.md rather than
+# vendoring them into this history.
+.claude/skills/

@@ -65,6 +65,53 @@ expect(len(w.split(r"\N")) <= 2, "never exceeds max_lines")
 expect(wrap_caption("", 20, 2) == "", "empty text yields empty caption")
 expect(r"\N" not in wrap_caption("short line", 40, 2), "short text stays on one line")
 
+# REGRESSION: burned captions used to run off BOTH edges of the frame.
+# wrap_caption capped the line COUNT but then joined every leftover line into
+# the last one with no length cap ("cram the rest into the last"), so any cue
+# longer than max_chars_per_line * max_lines produced an unbounded final line.
+# The assertions above never caught it because the line count stayed correct --
+# only the length was wrong. Found by rendering real speech and looking at the
+# pixels: a 72-character spoken sentence rendered as a line cut off at both
+# edges. Short custom captions and the sine-wave fixture never reach the
+# cram branch, which is why this survived every prior test run.
+def _worst_line(text, width=26, lines=2):
+    out = wrap_caption(text, width, lines)
+    return max((len(ln) for ln in out.split(r"\N")), default=0)
+
+# ABSOLUTE bound, measured off rendered 1080-wide frames: 29 chars sits inside
+# with margin, 32 reaches the frame edge with none. Deliberately NOT derived
+# from captions.OVERFLOW_TOLERANCE -- the first version of this test computed
+# the bound from that constant, which made it self-referential and therefore
+# vacuous: widening the tolerance widened the bound and nothing failed. A
+# regression guard must not move when the thing it guards moves.
+_FRAME_EDGE_CHARS = 32
+_bound = _FRAME_EDGE_CHARS
+_overflowing = "Everyone obsesses over the look, the first three seconds, the thumbnail."
+expect(_worst_line(_overflowing) <= _bound,
+       f"a long spoken sentence never exceeds {_bound} chars on any line")
+expect(len(wrap_caption(_overflowing, 26, 2).split(r"\N")) <= 2,
+       "...and still respects max_lines while doing it")
+# A single unbreakable token is never split by greedy wrapping, so it needs the
+# same clamp -- otherwise the guarantee holds for sentences and fails for URLs.
+expect(_worst_line("supercalifragilisticexpialidocious" * 3) <= _bound,
+       "one unbreakable token is clamped, not left to overflow")
+# Must NOT over-correct: this cue rendered correctly before the fix at 29
+# chars, and truncating it would be a worse bug than the one being fixed.
+_fits = wrap_caption("You have to earn every single second after the look.", 26, 2)
+expect("…" not in _fits,
+       "a cue that only slightly exceeds the target is widened, never truncated")
+# Property check across many shapes, not just the cases already seen.
+import random as _random, string as _string  # noqa: E402
+_random.seed(11)
+_worst = 0
+for _ in range(2000):
+    _t = " ".join(
+        "".join(_random.choices(_string.ascii_letters, k=_random.randint(1, 40)))
+        for _ in range(_random.randint(1, 14))
+    )
+    _worst = max(_worst, _worst_line(_t))
+expect(_worst <= _bound, f"fuzzed cues never exceed {_bound} chars (worst {_worst})")
+
 print("\n=== cue timing ===")
 transcript = [
     TranscriptSegment(0.0, 5.0, "before the clip"),

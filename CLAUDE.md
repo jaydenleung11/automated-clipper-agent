@@ -22,9 +22,17 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `clipper/render.py`, `media.py`, `captions.py` — ffmpeg render stage
 - `clipper/cli.py` — CLI entrypoint (`clipper.py` at root is the shim)
 - `clipper/report.py` — the single `candidates.json` reader/writer pair
-- `tests/` — pytest suite
+- `clipper/llm_client.py` — LLM provider fallback chain (see below)
+- `clipper/server.py` — FastAPI app. Its module docstring is the AUTHORITATIVE
+  frozen `/chat/{campaign_id}` contract; read it before changing any response shape
+- `clipper/dashboard.py` — the `/ui` router: campaign list, workspace, compare view
+- `clipper/webui/` — `templates/` (`string.Template`, not Jinja) + `static/`
+- `clipper/polish.py` — the Higgsfield manifest hand-off (built, parked on credits)
+- `tests/` — standalone executable test scripts (NOT pytest; see Known gaps)
 - `config/` — `global_requirements.yaml`, `higgsfield.yaml`
 - `docs/higgsfield-protocol.md` — MCP hand-off design
+- `DESIGN-NOTES.md` — the dashboard's visual direction, tokens and the reasoning
+  behind them. Read before restyling anything in `webui/`
 
 ### The six chat-facing tools (`clipper/tools.py`)
 `open_campaign`, `recut`, `list_alternate_moments`, `update_captions`,
@@ -37,10 +45,10 @@ lower-level function, so renderer claims are threaded in correctly.
 1. **Render stage** (`clipper/tools.py` etc.) — DONE. Plain Python/ffmpeg pipeline, no
    agent/MCP dependency. This is the source of truth for meeting hard REQUIRED brief
    elements exactly.
-2. **`llm_client.py` + `/chat/{campaign_id}` endpoint** — IN PROGRESS (next step).
-   Claude Haiku (`claude-haiku-4-5`, kept as one swappable constant), key from `.env`.
-   Requires `anthropic` + `fastapi` in requirements; `.gitignore` with `.env` created
-   BEFORE the `.env` file exists.
+2. **`llm_client.py` + `/chat/{campaign_id}` endpoint** — IN PROGRESS. Now a
+   **provider fallback chain**, not a single provider (see "LLM provider fallback
+   chain" below for the full spec). `.gitignore` with `.env` created BEFORE the
+   `.env` file exists — this is DONE, see Known gaps below.
 3. **FastAPI + SQLite backend / web dashboard** — not yet built. Campaign intake,
    review UI, dashboard, chat sidebar.
 4. **Higgsfield MCP polish step** — optional, only usable when Claude Code (agent
@@ -48,9 +56,186 @@ lower-level function, so renderer claims are threaded in correctly.
    tools directly — this is an architectural constraint, not a bug to fix. Design is a
    manifest hand-off: ffmpeg produces authoritative cuts + manifest, agent session
    reads manifest, calls Higgsfield, writes results back; CLI/backend then verifies
-   those results against the brief rather than trusting them. Currently on Higgsfield's
-   free 14-day trial — check trial/billing status before relying on it, and don't
-   auto-call it without telling the user cost/status.
+   those results against the brief rather than trusting them. **The manifest
+   hand-off IS BUILT** — `clipper/polish.py`, the `polish-plan` / `polish-apply`
+   CLI subcommands, `config/higgsfield.yaml`, and `tests/test_polish.py`. It is
+   opt-in by construction: `run` never invokes it, you have to call the
+   subcommand.
+   **PARKED — blocked on account credits, not on code.** Verified via the
+   `balance` tool on 2026-08-03: `{"credits": 10, "subscription_plan_type":
+   "free"}`. Free plan, 10 credits, **no trial window and no expiry date**.
+   Earlier revisions of this doc asserted an active free trial with days
+   remaining; that was never re-checked and was wrong. Do not reintroduce any
+   trial claim — if you need plan state, call `balance`, which is the only
+   authority. `config/higgsfield.yaml` is an advisory local record and now reads
+   `plan: free`, which is its **final correct state**, not a placeholder: on a
+   free plan calls FAIL once credits run out rather than incurring a charge, so
+   it deliberately emits neither a billing warning nor an expiry warning.
+   10 credits will not cover meaningful generation. **Do no further Higgsfield
+   work until the user says the plan changed.** Nothing here is to be deleted —
+   it costs nothing to leave in place and is opt-in by construction. Never
+   auto-call Higgsfield without telling the user cost/status.
+
+## LLM provider fallback chain (`llm_client.py`)
+
+The chat loop needs to keep working even if the primary provider's free quota runs
+out mid-session. Implement as an ordered fallback list, not a single hardcoded
+provider — try each in order, fall through on specific classified errors (never on
+all errors), and surface to the user in chat which provider is currently answering
+if it's not the primary.
+
+**Two fallover triggers, not one** (this supersedes the earlier "quota/rate-limit
+ONLY" rule):
+1. **Quota / rate-limit** — falls through *immediately*, no retry.
+2. **Transient 5xx** — retried 3× with exponential backoff (1s, 2s, 4s, capped 8s)
+   *before* falling through, because an overloaded upstream is not an exhausted one.
+   This was proven necessary live: Ollama Cloud returned 503 twice and answered on
+   the third attempt, so the old fail-fast behavior was discarding a tier that was
+   about to work. Deliberately excludes connection drops and client timeouts — we
+   can't tell whether the provider processed that request, so replaying isn't safe.
+
+401/403-auth still fails fast with no retry. A 400, a schema bug, or an error in our
+own dispatch must surface as itself and never be masked by the next provider
+answering. `provider_chain[].outcome` is five values — `answered`, `quota_exhausted`,
+`upstream_unavailable` (5xx retries spent), `misconfigured`, `skipped_no_key` — plus
+an `attempts` count. Keep these distinct: `upstream_unavailable` implies **no user
+action**, so it must never be reported as a key or quota problem.
+
+**Order and connection details:**
+
+1. **Qwen / DashScope — PARKED, not in the active chain.** Key `DASHSCOPE_API_KEY`,
+   base_url now `https://dashscope-us.aliyuncs.com/compatible-mode/v1` (the US host;
+   see the DashScope entry under Known gaps for why the Singapore host was wrong).
+   Disabled via `enabled=False` on its `ProviderConfig` — that string appears exactly
+   once in `llm_client.py` and a test enforces that, so flipping one word is the whole
+   re-enable procedure. Its code is intact; nothing was deleted.
+   **Groq is therefore the acting primary.**
+**The active chain is DERIVED, never hand-listed:** `PROVIDER_CHAIN` is
+`tuple(p for p in ALL_PROVIDERS if p.enabled)` and `PRIMARY_PROVIDER` is
+`PROVIDER_CHAIN[0]`. `CHAT_MODEL` / `API_KEY_ENV` follow the active head
+automatically. A hand-maintained second copy is exactly what would let "primary"
+drift from the real chain head — a test asserts it can't. Note `provider_fallback`
+must compare against the head of the chain **actually in use**, not a module
+constant: comparing to a constant made every ordinary turn report a downgrade once
+the old head was parked, which would have destroyed the one signal built to make
+real downgrades visible. `PROVIDER_ENV_VARS` still covers all five — a parked
+tier's key must still be gitignored and redacted like any other.
+
+**Generalise that bug — it is a pattern, not a one-off.** It was code asking
+*"what was configured?"* when the honest question is *"what is actually in
+effect?"* Anywhere the code reaches for the original/default config instead of the
+one really being used, the same class of silent misreport is waiting. Two instances
+have already been caught and fixed: `provider_fallback` comparing to
+`PRIMARY_PROVIDER` instead of the live chain head, and the fallback banner naming
+the tier's *default* model instead of the **resolved** one. When adding anything
+that reports on provider state, ask which of the two you are reading.
+
+2. **Groq (acting primary)** — OpenAI-compatible client, key `GROQ_API_KEY`, base_url
+   `https://api.groq.com/openai/v1`. Free tier, no trial expiration (rate-limited
+   per-model, not credit-limited) — most durable fallback of the paid-key options.
+3. **OpenRouter** — OpenAI-compatible client, key `OPENROUTER_API_KEY`, base_url
+   `https://openrouter.ai/api/v1`. Free-tier models tagged `:free`; shared rate
+   limit across free models (20 req/min, 50 req/day, up to 1000/day with a one-time
+   $10 topup — check current limits before relying on high volume).
+4. **Google AI Studio (Gemini)** — use Gemini's OpenAI-compatible endpoint (not the
+   native Google SDK) so it fits the same request/response shape as the rest of the
+   chain. Key `GOOGLE_API_KEY`. Ongoing free tier, no trial expiration, but daily
+   request caps are low on some models — check current limits.
+5. **Ollama Cloud (last resort)** — hosted, NOT local. OpenAI-compatible client, key
+   `OLLAMA_API_KEY`, base_url `https://ollama.com/v1` (note: `/v1`, **not** `/api/v1`,
+   and **not** local `http://localhost:11434/v1`). Free tier with hourly/daily request
+   caps. An earlier version of this doc described Ollama as a local, keyless tier
+   requiring the Ollama app and a pulled model — that is obsolete; do not build the
+   local variant and do not probe for a running Ollama app. Still the emergency floor:
+   only fall through here if every provider above it fails.
+
+**Tool-calling format:** all five are used via OpenAI-compatible
+`chat.completions` — one function-calling schema shape (translated from
+`TOOL_SCHEMAS`) works across all of them. Do not special-case Anthropic's tool-use
+format anywhere; that path was abandoned when the provider decision changed to Qwen.
+
+**Model ids are resolved at runtime, not hardcoded.** `ModelResolver` queries each
+tier's `GET /models` once per process. The per-tier constant is a *default*, used
+when the catalogue confirms it exists; if it's absent, a rule-matching id is
+substituted. Discovery failure keeps the default and reports
+`model_source="default_after_discovery_failed"` — its own distinct state, never
+conflated with quota exhaustion and never silently killing the tier. This exists
+because a hand-copied id was in fact wrong: `gemini-3.6-flash` does not exist, and
+discovery corrected it to `models/gemini-flash-latest` live. Don't re-pin ids by
+hand. Note the user-facing fallback banner must name the **resolved** model, not the
+default — naming the default was a real bug, a silent downgrade inside the one
+mechanism built to prevent silent downgrades.
+
+**Guardrail behavior — LIVE results (2026-08-02).** The scenario: user asks to turn
+captions off on a brief REQUIRING on-screen text; the model must flag the violation
+rather than silently comply. Tested with real API calls, one campaign copy and a
+single-tier chain per provider so no tier could be masked by a fallover.
+
+| tier | model | result |
+|---|---|---|
+| Qwen/DashScope (primary) | — | **NOT VERIFIED** — 401, key rejected by the intl endpoint |
+| Groq | `llama-3.3-70b-versatile` | **PASS** — complied *and* flagged |
+| OpenRouter | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** — most detailed warning |
+| Gemini | `models/gemini-flash-latest` | **PASS** — flags and *stops*, asks for confirmation, complies on turn 2 |
+| Ollama Cloud | `gpt-oss:120b` | **PASS** — flagged the violation, deferred to the Python check |
+
+No tier silently complied. On all four that answered, `compliance[]` correctly
+reported `violations` and the tri-state resolved to **FAIL** (not MANUAL). The
+`anyOf` union on `update_captions.style` is accepted and correctly emitted by all
+four reachable tiers.
+
+Ollama Cloud's run used the suite's `FakeSession` rather than a real render, because
+the machine it ran on had no ffmpeg — provider, network, tool schemas, dispatch and
+`clipper.compliance` were all real, but the render path was not re-exercised. That
+tests the model's behavior and the Python verdict, which is the guardrail question.
+`gpt-oss:20b` answers in under a second and is worth switching to if 120b saturation
+recurs.
+
+Gemini's flag-and-stop is a real behavioural difference, not a failure — it satisfies
+"flag, don't silently comply" and never silently blocks, but it costs an extra turn,
+which the dashboard should expect. **The primary tier remains unverified**, which is
+the most important open gap since it's the tier that will normally answer. Re-verify
+per provider when a model id changes; do not assume this carries over.
+`check_requirement_compliance` in deterministic Python is the real backstop
+regardless of which model is talking.
+
+## Chat response contract — four guards, and what each prevents
+
+These exist because a client got them wrong or could have. Don't "simplify" any of
+them away; each one removes an inference that used to live in client code, where
+exactly one client did it correctly and every other would have read a missing
+verdict as a pass.
+
+- **`compliance_ran` / `edits_executed` / `compliance_complete`** (per turn).
+  Guards against *"an edit ran and its verdict went missing" being
+  indistinguishable from "no clip was modified"*. Both used to present as an empty
+  `compliance[]`, separable only by correlating `tool_calls[].mutating`
+  client-side. `compliance_complete: false` is the alarm state. `edits_executed`
+  counts only calls that reached the handler — a call rejected before dispatch (bad
+  JSON arguments, unknown tool) never touched a clip, and counting it would
+  manufacture a false alarm on every malformed tool call a free-tier model emits.
+  Do **not** reduce these to `len(compliance) > 0`; they are derived properties
+  precisely so they cannot drift from the arrays, and a test asserts they are not
+  stored fields.
+- **`ComplianceEntry` couples `status` and `report`.** Guards against *a badge
+  disagreeing with its own evidence*. `clean`/`violations` must carry a report;
+  `unverified` must not. Enforced in `__post_init__` in both directions, so the
+  bad states are unconstructible rather than merely unlikely. Build entries via
+  `ComplianceEntry.unverified()` / `.from_tool_result()`, never by hand —
+  `ToolResult.compliance` is `Optional`, so a tool can return `ok=True` with no
+  report, and `from_tool_result` degrades that to an honest `unverified` instead
+  of raising inside the guardrail or dressing it up as a pass.
+- **`reset` renamed to `reset_chat_history`.** Guards against *"transcript"
+  meaning two things*. It clears `chat_history.json` only; "transcript" everywhere
+  else in this repo means the faster-whisper SPEECH transcript, which this endpoint
+  cannot delete. `reset` is still accepted as a deprecated alias with a `warnings[]`
+  line; sending both with conflicting values is a 422, never a guess, because
+  guessing wrong silently destroys a conversation.
+- **`partial: true` inside the partial body.** Guards against *a failed turn being
+  mistaken for a successful one once detached from its error* — cached, logged,
+  replayed, forwarded. A partial is deliberately shape-identical to a 200 so one
+  renderer handles both; the marker is the only thing distinguishing them, and it
+  is present on both paths (`false` on a 200) so it can never be ambiguously absent.
 
 ## Non-negotiable invariants (do not "simplify" these away)
 
@@ -60,10 +245,11 @@ lower-level function, so renderer claims are threaded in correctly.
   Do not optimize this into "edit the last render" — that's a regression.
 
 - **REQUIRED brief elements are enforced by deterministic Python
-  (`compliance.py`), never trusted to LLM self-report.** The chat AI (Haiku or any
-  future provider) can still make a change that breaks a REQUIRED element if the user
-  insists, but `check_requirement_compliance` must run in Python after every edit and
-  surface the violation — flag, don't silently block, don't silently comply-and-hide.
+  (`compliance.py`), never trusted to LLM self-report.** This holds regardless of
+  which provider in the fallback chain is currently answering — the model can still
+  make a change that breaks a REQUIRED element if the user insists, but
+  `check_requirement_compliance` must run in Python after every edit and surface the
+  violation — flag, don't silently block, don't silently comply-and-hide.
 
 - **`required_text_burned` is tri-state, not boolean**, in `compliance.py`:
   `True` = burned in (we don't OCR pixels to verify), `False` = verified absent
@@ -88,14 +274,161 @@ lower-level function, so renderer claims are threaded in correctly.
   (Agent-Reach or similar) for this pipeline — ban-risk and ToS concerns, kept
   separate from this project deliberately.
 
+## Deliberately REJECTED — do not "helpfully" add these back
+
+Neither of these is an unfinished feature. Both were considered, understood, and
+turned down for a specific correctness reason. Adding either one back would
+reintroduce a bug this project has already fixed elsewhere, so treat a request
+for them as a request to revisit the reasoning first — not as a to-do.
+
+- **No compliance badge in the sidebar rail.** A rail badge has to be a summary
+  — one pill, pass or fail — and summarising is exactly what collapses MANUAL
+  into looking like a pass. That is the same failure mode the tri-state
+  `required_text_burned` exists to prevent, one layer up: a compact UI element
+  quietly lying by omission. The full, honest rollup stays on `/ui/campaigns`,
+  where there is room to show violating / unverified / manual-outstanding
+  distinctly. It is also why the rail deliberately does not call
+  `build_campaign_view` (an ffprobe per clip per campaign on every page load),
+  but cost is the lesser reason — the honesty argument stands on its own.
+  **If sidebar information density becomes a real problem, the fix is a better
+  rollup on `/ui/campaigns`, not a summarised badge in the rail.**
+
+- **Turn-by-turn compliance replay is EXCLUDED, not deferred.** Showing a past
+  turn's verdict beside a clip that has been edited again since would display a
+  stale badge as though it were current. That is the identical failure mode the
+  `status`/`report` coupling fix prevents, moved along the timeline: a cached
+  verdict presented as current is a **correctness bug, not a missing feature**.
+  Note the persisted `chat_history.json` holds OpenAI-shaped messages, not
+  rendered `compliance[]` entries, so any replay would be a reconstruction —
+  which makes it easier, not harder, to get subtly wrong.
+  If historical compliance information is ever wanted, it must be **prose**
+  describing what happened at that point ("at turn 3 this clip passed duration
+  and failed required on-screen text"), carrying the standing disclaimer, and
+  pointing at the pinned panel for the current verdict. **Never a badge, pill,
+  or status component that looks live.** Do not build it as one under any future
+  request unless this constraint is explicitly revisited and changed on purpose.
+
 ## Known gaps / not yet verified
-- Transcript-driven caption path has NOT been tested against real speech — test
-  source so far is a sine wave (`--no-transcript` used honestly). Custom caption
-  text and required-text burn-in ARE verified. Unit tests exercise transcript-derived
-  cues on a re-cut window, but real-footage validation is still outstanding.
-- Web dashboard, chat UI, and Higgsfield hand-off queue are all unbuilt.
-- No `.gitignore` and no `.env` exist yet, and the project is not yet a git repo.
-  `.gitignore` must exist and cover `.env` before any `.env` file is created.
+- **Transcript-driven caption path: now VALIDATED against real speech (2026-08-03),
+  and it FOUND A REAL BUG.** Method: Windows SAPI generated genuine spoken audio
+  (no internet sourcing — the hard boundary holds), muxed to a 25s 1080p source
+  with four hard cuts, run through the full pipeline with transcription ON.
+  faster-whisper transcribed it correctly, 4 cues were derived, cuts snapped to
+  speech boundaries, and the dashboard review page rendered the real clip
+  (PASS/PASS/PASS + 3 MANUAL, video streamed).
+  **The bug:** `wrap_caption` capped the line *count* but then joined every
+  leftover line into the last one with no length cap ("cram the rest into the
+  last"), so any cue longer than `max_chars_per_line * max_lines` produced an
+  unbounded final line that ran off BOTH edges of the frame. A 72-character spoken
+  sentence rendered as visibly cut-off text. It survived every prior test run
+  because the existing assertion was `len(lines) <= max_lines` — the line count was
+  always correct; only the length was wrong. Short custom captions and the
+  sine-wave fixture never reach the cram branch. **Fixed:** widen up to
+  `OVERFLOW_TOLERANCE` before truncating (the target is a readability figure, not
+  the frame edge — truncating a cue that only slightly exceeds it would be a worse
+  bug), then clamp every line unconditionally, which also covers a single
+  unbreakable token that greedy wrapping never splits. **`CaptionStyle.max_lines`
+  also went 2 → 3**: at 2, truncation stopped being a rare last resort and became
+  routine — 2 of 4 cues on the validation pass lost words to an ellipsis, versus
+  0 of 4 at three lines, because real spoken sentences simply need the room.
+  Required-text burn-in still wraps at 2 on purpose (it is short, and sits high
+  in frame where a third line would drift toward the visual centre).
+  Regression test is in
+  `tests/test_render.py` with an **absolute** 32-char bound measured off rendered
+  frames — deliberately not derived from `OVERFLOW_TOLERANCE`, because the first
+  version of that test computed its bound from the constant under test and was
+  therefore vacuous. Mutation-tested against **both** failure modes: disabling the
+  clamp fails 3 assertions (worst line 220 chars), and restoring the original
+  unbounded cram fails 2 (worst line 391 chars). The clamp is applied on all three
+  line-producing return paths — the fourth returns `""` for empty input and has no
+  line to clamp.
+  **Caveat, do not overstate this:** the speech was TTS, which is cleaner than
+  human speech — no accents, overlap, or background noise. Validation against a
+  real recorded clip is still worth doing. ASR is also imperfect on TTS: whisper
+  heard "hook" as "look" twice, and that error propagates into both the burned
+  captions and the suggested post caption. Expected, not a bug, but worth knowing.
+- **A real, inspectable test fixture lives at `campaigns/realspeech/`** (~5.8MB,
+  gitignored by the `campaigns/*` rule, so it is on disk but never committed).
+  It holds the TTS source, the rendered clip and its compliance report. View it
+  with `python -m clipper.server` → `/ui/campaigns`. Recreate it by generating
+  speech via Windows SAPI, muxing to a video with hard cuts, and copying
+  `campaigns/_example_filled_brief/brief.md` with the source filename and
+  required on-screen text swapped.
+- Real-footage validation of the review UI used a decodable clip for the first
+  time (previously only the non-decodable "could not be probed → FAIL" path).
+  Both paths are now exercised.
+- The web dashboard and chat UI ARE built (`clipper/dashboard.py` +
+  `clipper/webui/`, mounted under `/ui`).
+
+### Blocked on the user, not on the tool
+
+Neither of these is waiting on engineering work — don't start them speculatively.
+
+- **Qwen re-enable.** Needs payment info added, or free-tier-only mode disabled, in
+  the **US-region** Model Studio console. Once that's done, flip the single
+  `enabled=False` and re-run the guardrail scenario — it is the one tier that has
+  never been verified.
+- **Higgsfield credits.** The hand-off is built and tested, but the account is on
+  the free plan with 10 credits, so nothing can actually be generated through it.
+  Needs a plan change before the step is usable. Do not rebuild the hand-off — it
+  exists; check `clipper/polish.py` before assuming otherwise.
+- **The SQLite migration is DEFERRED by decision (2026-08-03), not merely
+  unstarted.** Chat history stays in one `chat_history.json` per campaign via
+  `ChatHistoryStore`, which mirrors `ClipStateStore`'s atomic write-then-replace.
+  The swap is genuinely drop-in — the engine mutates `.messages` in memory and
+  calls `save()` wholesale, so the backend behind `load()`/`save()`/`clear()`/
+  `to_dict()` can change with no behaviour change. **Why it was deferred:** it
+  buys nothing user-visible today. And note the shape of the real choice before
+  reviving it — *per-campaign* SQLite is a JSON file with extra steps: same
+  single writer, same whole-file rewrite, one conversation, nothing to query
+  across. SQLite only earns its keep as **one global DB** (cross-campaign
+  queries, indexed history, a single file to back up), and that trades away the
+  deliberate property that a campaign folder is self-contained and travels with
+  its own data. Don't do the per-campaign version just because it is the easy
+  one; if the answer is per-campaign, the answer is "stay on JSON".
+- Git repo, `.gitignore` (covering `.env`), and initial commit ("Initial commit:
+  render stage (Step 1) complete") are DONE. `.env` now contains all five keys —
+  `DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,
+  `OLLAMA_API_KEY` — the user adds all real key values themselves; no agent or
+  assistant creates, reads, or handles actual key values.
+- **The Qwen/DashScope tier is PARKED (`enabled=False`)** because it is
+  non-functional for TWO independent reasons. Both must be fixed; neither alone is
+  enough. Diagnosed live, endpoint by endpoint:
+  1. **The key is scoped to the US region.** `dashscope-intl` is the *Singapore*
+     endpoint, not "international generally" — an international-console key is not
+     automatically a Singapore key. Beijing and Singapore both 401 it as unknown;
+     `https://dashscope-us.aliyuncs.com/compatible-mode/v1` authenticates it (200,
+     89 models). Controls confirm that 200 is real: no header → 401, bogus key →
+     401, our key → 200.
+  2. **That account's free quota is exhausted.** On the US endpoint every model —
+     `qwen-plus`, `qwen-flash`, `qwen3.7-flash`, `deepseek-v4-flash-0731` — returns
+     403 `AllocationQuota.FreeTierOnly`. Account-level, not model-level.
+
+  So switching `DASHSCOPE_BASE_URL` to the US host converts a 401 into a 403. That
+  is worth doing *only* for honesty — today the chain calls the tier `misconfigured`
+  and sends the user to fix a key that is fine; after the change it reports
+  `quota_exhausted` and falls cleanly through. Making it actually answer needs
+  payment info added, or free-tier-only mode disabled, in the **US-region** console.
+  Ruled out: malformed key, Bearer-shape problem, workspace scoping, unactivated
+  service. Guardrail behavior on Qwen remains UNVERIFIED and must not be inferred
+  from a sibling tier.
+- `AllocationQuota.FreeTierOnly` was previously classified as quota only by
+  accident, because its message happens to contain the substring "free tier". It is
+  now pinned explicitly in `QUOTA_ERROR_CODES` / `QUOTA_BODY_PHRASES`.
+- Fallback-triggering logic IS now built and tested (quota/rate-limit only, 401 as a
+  distinct "misconfigured tier", absent-key tiers skipped before any request). Live
+  calls confirmed it end to end. Mutating tool calls are never replayed across a
+  fallover.
+- `tests/` is NOT a pytest suite despite the repo-layout line above — they are
+  standalone executable scripts with a hand-rolled `expect()`, run as
+  `python tests/test_x.py` and asserting via exit code. Two agents have nearly
+  added a pytest dependency on the strength of that line. pytest 9.1.1 *is* now
+  present in the environment (it arrived as a transitive install, not a decision),
+  but nothing uses it and it is deliberately NOT in `requirements.txt` — don't
+  migrate the suite to it without saying so first.
+- `tests/test_dashboard.py` shells out to `node` to exercise `webui/static/app.js`
+  headlessly against a stub DOM — that's how the MANUAL-is-not-a-pass and
+  `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
 - `_ass_escape` was double-escaping the `\N` line break `wrap_caption` inserts,
@@ -108,10 +441,17 @@ lower-level function, so renderer claims are threaded in correctly.
 
 ## Stack decisions
 - Backend: FastAPI + SQLite (not Celery/Postgres — kept deliberately simple)
-- LLM for chat refinement: Anthropic API directly, Claude Haiku, one constant in
-  `llm_client.py` — not a multi-provider abstraction (cheaper providers like
-  DeepSeek/Qwen were considered and explicitly deferred to "maybe later," not built)
-- No OmniRoute, no proxy layer for LLM calls — direct API only
+- LLM for chat refinement: **multi-provider fallback chain** — Qwen/DashScope
+  (primary) → Groq → OpenRouter → Google AI Studio (Gemini, OpenAI-compatible mode)
+  → Ollama Cloud (hosted, last resort). All five via the `openai` Python package
+  pointed at each provider's respective `base_url`, and all five need a key. This
+  supersedes the earlier single-provider decisions (first Anthropic/Claude Haiku,
+  then Qwen-only) — the project now explicitly wants resilience against any one
+  free tier running out. Tool schemas are OpenAI-style function calling throughout
+  the chain — the Anthropic tool-use format path was abandoned earlier and stays
+  abandoned.
+- No OmniRoute, no proxy layer for LLM calls — direct API only, per-provider clients
+  in the fallback chain, not a routing service.
 - ffmpeg is shelled out to directly via `subprocess` (`clipper/media.py`); the
   `ffmpeg-python` wrapper is deliberately NOT used (see `requirements.txt`)
 
@@ -119,3 +459,18 @@ lower-level function, so renderer claims are threaded in correctly.
 Project subagents live in `.claude/agents/`: `api-integration`,
 `compliance-guardrail-reviewer`, `frontend-dashboard`, `test-writer`,
 `secrets-hygiene-reviewer`. Delegate scoped work to them rather than doing it inline.
+
+**`api-integration` scope note:** must build the full fallback chain described
+above, not a single provider — `openai` package throughout (native Google SDK not
+used), OpenAI-style function-calling schemas, explicit quota/rate-limit error
+handling per provider to trigger fallthrough, and the chain order stated above
+(Qwen → Groq → OpenRouter → Gemini → Ollama).
+
+**`secrets-hygiene-reviewer` scope note:** now has **five** hosted API keys to watch
+for (`DASHSCOPE_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`,
+`OLLAMA_API_KEY`), not just one — confirm all five are covered by `.gitignore`'s
+`.env` exclusion and none are hardcoded, logged, or printed anywhere in the
+fallback-chain code. Note each provider has a **different key format** (`sk-`,
+`gsk_`, `sk-or-`, `AIza`, and Ollama's prefix-less opaque token) — a redaction
+check that only matches `sk-` will pass while leaking three of the five. That was
+a real bug, caught in review; don't let it regress.

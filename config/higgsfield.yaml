@@ -8,8 +8,15 @@
 # Whether the polish step is offered at all. Set to false to disable entirely.
 enabled: true
 
-# Your current plan, as you understand it: trial | paid | unknown
-plan: trial
+# Your current plan, as you understand it: free | trial | paid | unknown
+#
+# Set to 'free' on 2026-08-03 after the `balance` tool reported
+# {"credits": 10, "subscription_plan_type": "free"}. There is no active trial
+# and no days remaining -- an earlier note in CLAUDE.md claiming a live 14-day
+# trial was stale. 10 credits is not enough for meaningful generation work, so
+# treat this step as unavailable until the plan changes. `balance` remains
+# authoritative; this line is only a local record.
+plan: free
 
 # First day of the free trial, YYYY-MM-DD. Leave blank if you are unsure --
 # the tool will say it cannot check expiry locally rather than guess.

@@ -1,0 +1,84 @@
+<section class="page-head">
+  <h1>New campaign</h1>
+  <p class="hint">
+    Creates a folder under <code>${campaigns_dir}</code> with a <code>brief.md</code>
+    the parser can read back. Everything is user-supplied: give the path to footage
+    that is <strong>already on this machine</strong>. This tool never downloads,
+    fetches or scrapes anything, and a URL here is refused rather than followed.
+  </p>
+</section>
+
+<form class="card intake" method="post" action="/ui/campaigns/new">
+  <h2>Basics</h2>
+  <label>Campaign folder id <span class="req">required</span>
+    <input name="campaign_id" required placeholder="acme-launch"
+           pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}">
+    <em>Letters, digits, dot, dash, underscore. This is the folder name and the id the chat endpoint uses.</em>
+  </label>
+  <label>Campaign name
+    <input name="campaign_name" placeholder="Acme launch - Clipping Culture">
+  </label>
+  <label>Source platform (Whop group)
+    <input name="source_platform" placeholder="Clipping Culture">
+  </label>
+  <label>Target posting platform(s)
+    <input name="target_platforms" placeholder="TikTok / IG Reels / YT Shorts">
+  </label>
+  <label>Payout structure
+    <input name="payout" placeholder="per 1k views - for your own tracking, not used by the tool">
+  </label>
+  <label>Source footage &mdash; local file path(s), one per line <span class="req">required</span>
+    <textarea name="source_files" rows="3" required
+              placeholder="C:\Users\you\Videos\interview_raw.mp4"></textarea>
+    <em>Files you downloaded yourself. Each is copied into the campaign folder, because
+        the brief parser only resolves sources that live inside it. Nothing is fetched.</em>
+  </label>
+
+  <h2>REQUIRED elements <span class="hint">breaking these is what gets a submission rejected</span></h2>
+  <label>Min/max duration <span class="req">required</span>
+    <input name="duration" required placeholder="15-60s">
+    <em>Not guessable, so it is not optional here either. e.g. <code>15-60s</code>, <code>min 15s max 60s</code>, <code>under 60 seconds</code>.</em>
+  </label>
+  <label>Required format / aspect ratio
+    <input name="aspect_ratio" value="9:16" placeholder="9:16">
+  </label>
+  <label>Required audio
+    <input name="required_audio" placeholder="exact filename in this folder, or leave blank for source audio">
+    <em>If the brief mandates an exact track, put that file in the campaign folder yourself. The tool will not fetch audio.</em>
+  </label>
+  <label>Required on-screen text / captions
+    <input name="on_screen_text" placeholder="exact wording if the brief specifies it">
+  </label>
+  <label>Required hashtags / tags
+    <input name="hashtags" placeholder="#acme #ad @acme">
+  </label>
+  <label>Other hard requirements (one per line, pasted verbatim)
+    <textarea name="other_required" rows="3"></textarea>
+  </label>
+
+  <h2>Creative guidance <span class="hint">flexible</span></h2>
+  <label>Tone / vibe <input name="tone"></label>
+  <label>What kind of moment to clip <input name="moment_type"></label>
+  <label>CTA to include <input name="cta"></label>
+
+  <h2>Style reference</h2>
+  <p class="hint">
+    From official, no-login sources only &mdash; TikTok Creative Center, Meta Ad Library,
+    YouTube Trending. Fill this in: it is what makes the generator lean toward the edit
+    style that is actually working.
+  </p>
+  <label>Reference post(s) looked at <input name="reference_posts"></label>
+  <label>Why it worked <input name="why_it_worked"></label>
+  <label>Editing patterns to borrow <input name="editing_patterns"></label>
+
+  <h2>Notes for the tool</h2>
+  <label>Number of candidate clips wanted <input name="candidate_count" value="4"></label>
+  <label>Anything to avoid clipping <input name="avoid"></label>
+
+  <button type="submit">Create campaign folder</button>
+  <p class="hint">
+    Creating the folder does not render anything. Candidate generation is a long
+    ffmpeg job and runs from the command line on purpose &mdash; the next page shows you
+    the exact command.
+  </p>
+</form>
