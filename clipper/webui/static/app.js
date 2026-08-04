@@ -459,7 +459,132 @@ function initTabs(group) {
   });
 }
 
+/* --- shell navigation ----------------------------------------------------
+ *
+ * Moving between a campaign, its comparison table and one of its clips swaps
+ * ONLY the context column. The chat column is never unmounted, so the
+ * conversation, the composer's contents and #provider-banner all survive --
+ * which is the whole point of doing this rather than a full page load.
+ *
+ * Everything here is an enhancement over real links:
+ *
+ *  * links keep their href and are followed normally unless this code decides
+ *    it can do better. Nothing is a button pretending to be a link.
+ *  * pushState pushes EXACTLY the URL the link named, so every state stays
+ *    addressable, bookmarkable and reloadable, and the server renders the same
+ *    view for it.
+ *  * every failure -- non-2xx, network error, a body that is not HTML, no
+ *    context column, a chat column that no longer matches -- falls through to
+ *    an ordinary navigation. The user always lands on the page they asked for;
+ *    the worst case is that it costs a reload.
+ *
+ * The fragment is server-rendered HTML injected as-is. It is NOT re-rendered
+ * here: dashboard.py builds the context column once and returns that same
+ * string for both paths, so a swapped-in compliance panel is byte-identical to
+ * the one a full load would have produced. A second client-side renderer for
+ * the same verdicts is how MANUAL eventually gets drawn as a pass on one path
+ * and not the other.
+ */
+const WORKSPACE_PREFIX = "/ui/campaigns/";
+const WORKSPACE_HREF =
+  /^\/ui\/campaigns\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\/compare|\/clips\/candidate_[0-9]{2,3})?$/;
+
+/* An allowlist, not a denylist. A link is swappable only if it is one of the
+ * three known workspace shapes AND belongs to the campaign this chat panel is
+ * bound to. A link to a DIFFERENT campaign is a different conversation, so it
+ * is deliberately left as a full navigation -- keeping the chat mounted across
+ * that would point the composer at the wrong campaign. */
+function isWorkspaceHref(href, campaignId) {
+  if (!href || !campaignId) return false;
+  if (!WORKSPACE_HREF.test(href)) return false;
+  const base = WORKSPACE_PREFIX + campaignId;
+  return href === base || href.indexOf(base + "/") === 0;
+}
+
+function initShell(root) {
+  const campaignId = root.dataset && root.dataset.campaignId;
+  const column = document.querySelector(".context-col");
+  // No container means no enhancement: every link then behaves as written.
+  if (!campaignId || !column) return;
+
+  function chatMounted() { return !!root.querySelector("#chat-form"); }
+
+  function swap(href, push) {
+    // The local prefix is written as a LITERAL here on purpose. The
+    // fetch-target guard in tests/test_dashboard.py classifies a fetch by the
+    // source text of its first argument and FAILS on one it cannot vouch for,
+    // rather than waving it through -- so a URL assembled entirely from
+    // variables would (correctly) break the build. `href` has already been
+    // matched against WORKSPACE_HREF, so the tail is a campaign id plus at
+    // most one of two known suffixes.
+    fetch("/ui/campaigns/" + href.slice(WORKSPACE_PREFIX.length) + "?fragment=1", {
+      headers: {"X-Requested-With": "workspace-fragment"}
+    }).then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const ctype = res.headers.get("content-type") || "";
+      if (ctype.indexOf("text/html") === -1) throw new Error("not html");
+      return res.text();
+    }).then(function (markup) {
+      const staging = document.createElement("div");
+      staging.innerHTML = markup;
+      const head = staging.querySelector(".context-head[data-chat-ready]");
+      // The chat column is not part of a fragment -- it is what survives the
+      // swap. If the target would not have had a composer (or would have had
+      // one where we have none), keeping ours would leave a chat box sitting
+      // over a campaign that answers 409. Hand off to a real navigation.
+      if (!head) throw new Error("no context head");
+      if ((head.getAttribute("data-chat-ready") === "1") !== chatMounted()) {
+        throw new Error("chat availability differs");
+      }
+      column.innerHTML = markup;
+      // The grid variant lives on .workspace, OUTSIDE the column, so the
+      // fragment has to carry it as data. Without this a swap into the
+      // comparison view kept the clip view's narrower column and clipped the
+      // signal table -- the same URL rendering differently depending on how
+      // you got there, which is exactly what pushing the real URL promises it
+      // will not do.
+      const shell = column.parentNode;
+      if (shell && shell.className.indexOf("workspace") !== -1) {
+        shell.className =
+          ("workspace " + (head.getAttribute("data-workspace-class") || "")).trim();
+      }
+      // Re-wire the tabs inside the content that just arrived. The click
+      // delegation below is on `column` itself, which is never replaced, so it
+      // needs no re-wiring.
+      column.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
+      const title = head.getAttribute("data-page-title");
+      if (title) document.title = title;
+      if (push) history.pushState({workspace: href}, "", href);
+      window.scrollTo(0, 0);
+    }).catch(function () {
+      window.location.href = href;
+    });
+  }
+
+  column.addEventListener("click", function (event) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    // Let the browser do what the user asked for: new tab, new window, save.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target && event.target.closest
+      ? event.target.closest("a[href]") : null;
+    if (!link || link.target || link.hasAttribute("download")) return;
+    const href = link.getAttribute("href");
+    if (!isWorkspaceHref(href, campaignId)) return;
+    event.preventDefault();
+    swap(href, true);
+  });
+
+  window.addEventListener("popstate", function () {
+    const href = window.location.pathname;
+    // Back out of the campaign entirely (or anywhere unrecognised) and this
+    // stops guessing: a real load renders whatever that URL actually is.
+    if (!isWorkspaceHref(href, campaignId)) { window.location.reload(); return; }
+    swap(href, false);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initChat);
   document.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
+  document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initShell);
 });

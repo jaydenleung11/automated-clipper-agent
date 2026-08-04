@@ -18,6 +18,12 @@
        response. Tab switching is a class swap in the browser, never a fetch,
        so a verdict is never re-rendered client-side from anything but what
        the server sent.
+
+     The context column is ONE slot, filled by _context_column_html(). That is
+     deliberate: a `?fragment=1` request returns exactly that same string and
+     nothing else, so the fragment cannot be a second rendering that drifts
+     from this one. The chat column is never part of a fragment - it is what
+     survives a swap, which is how the provider banner stays mounted.
 -->
 <div class="workspace ${workspace_class}">
 
@@ -26,12 +32,7 @@ ${chat}
   </section>
 
   <section class="context-col">
-    <header class="context-head">
-${head}
-    </header>
-${pinned}
-${tabs}
-${panels}
+${context}
   </section>
 
 </div>

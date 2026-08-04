@@ -848,6 +848,65 @@ def _tabs_html(group: str, items: list[tuple[str, str, str]]) -> tuple[str, str]
     )
 
 
+def _workspace_response(
+    *,
+    title: str,
+    head: str,
+    chat: str,
+    rail: str,
+    pinned: str = "",
+    tabs: str = "",
+    panels: str = "",
+    chat_ready: bool = True,
+    workspace_class: str = "",
+    fragment: bool = False,
+) -> HTMLResponse:
+    """A workspace, whole or as just its context column.
+
+    The context column is built exactly ONCE here. A full page load
+    interpolates that string into `workspace.html`; a `?fragment=1` request
+    returns the very same string with nothing around it. There is therefore no
+    second rendering that could disagree about the compliance HTML it carries
+    -- building the fragment a separate way is precisely how a MANUAL row would
+    end up drawn differently on the swapped-in copy.
+
+    The fragment path deliberately skips `page()`: no shell, no rail, no chat
+    column. What the browser already has for those stays exactly as it is,
+    which is the point -- the chat panel is never unmounted, so
+    `#provider-banner` and everything `initChat()` wired to it survive.
+
+    Three data attributes carry what the fragment cannot carry structurally,
+    because they belong to elements OUTSIDE the context column:
+
+    * `data-page-title`  -- the document title, so a swap does not leave a
+      stale one beside a URL that has moved on.
+    * `data-chat-ready`  -- whether a composer belongs on this page at all. A
+      swap that finds a mismatch falls back to a full navigation rather than
+      leaving a chat box over a campaign that answers 409.
+    * `data-workspace-class` -- the grid variant, which lives on the .workspace
+      element. Without it a swap into the comparison view kept the clip view's
+      narrower column and clipped the signal table, so the same URL rendered
+      differently depending on how you arrived. Found in a screenshot, not by
+      a test.
+    """
+    context = (
+        f'<header class="context-head" data-page-title="{esc(title)} - Clipper Agent" '
+        f'data-chat-ready="{"1" if chat_ready else "0"}" '
+        f'data-workspace-class="{esc(workspace_class)}">{head}</header>'
+        + pinned
+        + tabs
+        + panels
+    )
+    if fragment:
+        return HTMLResponse(context, headers={"Cache-Control": "no-store"})
+    body = render(
+        "workspace.html", workspace_class=workspace_class, chat=chat, context=context
+    )
+    return page(
+        title, body, banners=_env_banners(), nav=_nav("list"), rail=rail, wide=True
+    )
+
+
 def _campaign_badges_html(view: "CampaignView") -> str:
     """Campaign-level rollup pills. One source, used by the list page and the
     workspace head, so the two can never quote different numbers."""
@@ -1479,7 +1538,7 @@ def _brief_markdown(values: dict, source_names: list[str], duration: str) -> str
     response_class=HTMLResponse,
     include_in_schema=False,
 )
-def compare_page(campaign_id: str) -> HTMLResponse:
+def compare_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
     """All candidates side by side, ranked by score, with the signal breakdown.
 
     Deliberately a RANKED COMPARISON, not a decision tree. The picker computes
@@ -1487,6 +1546,11 @@ def compare_page(campaign_id: str) -> HTMLResponse:
     not eliminated in stages, so any staged/branching visualisation here would
     misrepresent the algorithm. Turning this into a real decision tree would
     mean changing how scoring is computed and logged, not how it is drawn.
+
+    `?fragment=1` returns only the context column. Error paths deliberately
+    ignore it and return the whole page with their real status code: the
+    client checks `res.ok` and falls through to an ordinary navigation, which
+    then lands on that same page properly.
     """
     try:
         campaign_dir = resolve_campaign(campaign_id)
@@ -1512,10 +1576,8 @@ def compare_page(campaign_id: str) -> HTMLResponse:
         # Rollup counts, on screen here exactly as on the campaign workspace.
         f'<div class="rollup">{_campaign_badges_html(view)}</div>'
     )
-    body = render(
-        "workspace.html",
-        workspace_class="compare-workspace",
-        chat=_chat_sidebar_html(view.campaign_id),
+    return _workspace_response(
+        title=f"Compare candidates - {view.name}",
         head=head,
         # The table carries per-clip compliance badges, so it is pinned rather
         # than tabbed -- same rule as the compliance panel on a clip.
@@ -1524,19 +1586,17 @@ def compare_page(campaign_id: str) -> HTMLResponse:
             table=compare_table_html(view.campaign_id, view.clips),
             glossary=signal_glossary_html(signal_columns(view.clips)),
         ),
-        tabs="",
-        panels="",
-    )
-    return page(
-        f"Compare candidates - {view.name}", body, banners=_env_banners(),
-        nav=_nav("list"), rail=campaign_rail_html(view.campaign_id), wide=True,
+        chat=_chat_sidebar_html(view.campaign_id),
+        rail=campaign_rail_html(view.campaign_id),
+        workspace_class="compare-workspace",
+        fragment=bool(fragment),
     )
 
 
 @router.get(
     "/ui/campaigns/{campaign_id}", response_class=HTMLResponse, include_in_schema=False
 )
-def campaign_page(campaign_id: str) -> HTMLResponse:
+def campaign_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
     try:
         campaign_dir = resolve_campaign(campaign_id)
     except llm_client.InvalidRequest as exc:
@@ -1555,22 +1615,21 @@ def campaign_page(campaign_id: str) -> HTMLResponse:
             '<p class="hint rollup-note">No candidate clips exist yet, so nothing '
             "has been checked. That is not a pass &mdash; it is nothing to check.</p>"
         )
-        body = render(
-            "workspace.html",
-            workspace_class="",
-            chat=_not_runnable_chat_html(campaign_dir),
+        return _workspace_response(
+            title=view.name,
             head=head,
             pinned=(
                 '<section class="card error-card">'
                 "<h2>Why this campaign is not ready</h2>"
                 f'<pre class="problem">{esc(view.problem)}</pre></section>'
             ),
-            tabs="",
-            panels="",
-        )
-        return page(
-            view.name, body, banners=_env_banners(), nav=_nav("list"), rail=rail,
-            wide=True,
+            # There is no composer on this page. A swap that arrives here while
+            # one IS mounted must do a full navigation instead of leaving a chat
+            # box over a campaign that answers 409.
+            chat_ready=False,
+            chat=_not_runnable_chat_html(campaign_dir),
+            rail=rail,
+            fragment=bool(fragment),
         )
 
     required_rows = "".join(
@@ -1636,17 +1695,14 @@ def campaign_page(campaign_id: str) -> HTMLResponse:
         ],
     )
 
-    body = render(
-        "workspace.html",
-        workspace_class="",
-        chat=_chat_sidebar_html(view.campaign_id),
+    return _workspace_response(
+        title=view.name,
         head=head,
-        pinned="",
         tabs=tabs,
         panels=panels,
-    )
-    return page(
-        view.name, body, banners=_env_banners(), nav=_nav("list"), rail=rail, wide=True
+        chat=_chat_sidebar_html(view.campaign_id),
+        rail=rail,
+        fragment=bool(fragment),
     )
 
 
@@ -1655,7 +1711,7 @@ def campaign_page(campaign_id: str) -> HTMLResponse:
     response_class=HTMLResponse,
     include_in_schema=False,
 )
-def clip_page(campaign_id: str, clip_id: str) -> HTMLResponse:
+def clip_page(campaign_id: str, clip_id: str, fragment: int = 0) -> HTMLResponse:
     try:
         campaign_dir = resolve_campaign(campaign_id)
     except llm_client.InvalidRequest as exc:
@@ -1835,18 +1891,15 @@ def clip_page(campaign_id: str, clip_id: str) -> HTMLResponse:
         ],
     )
 
-    body = render(
-        "workspace.html",
-        workspace_class="",
-        chat=_chat_sidebar_html(campaign_id, clip_id),
+    return _workspace_response(
+        title=f"{clip_id} - {view.name}",
         head=head,
         pinned=pinned,
         tabs=tabs,
         panels=panels,
-    )
-    return page(
-        f"{clip_id} - {view.name}", body, banners=_env_banners(), nav=_nav("list"),
-        rail=campaign_rail_html(campaign_id), wide=True,
+        chat=_chat_sidebar_html(campaign_id, clip_id),
+        rail=campaign_rail_html(campaign_id),
+        fragment=bool(fragment),
     )
 
 

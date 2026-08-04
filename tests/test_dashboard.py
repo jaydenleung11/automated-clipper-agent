@@ -433,6 +433,72 @@ expect(all(t.startswith("/chat/") or t.startswith("/ui/") for t in fetch_targets
 expect("http://" not in STATIC_JS and "https://" not in STATIC_JS,
        "app.js contacts no external host")
 
+# ---- the same question, asked so it cannot be dodged ----------------------
+#
+# The scan above only matches a fetch whose first argument is a DOUBLE-QUOTED
+# LITERAL. `fetch(url)`, `fetch(`...`)`, `fetch('...')` and `fetch(new URL(...))`
+# are all invisible to it -- findall returns nothing for them, `all([])` is
+# True, and the guard reports success while covering none of the code. That is
+# fail-OPEN, and this file has already been bitten twice by a check that
+# quietly stopped applying (a CSS selector matching no markup, a template sweep
+# scoped to one directory).
+#
+# So: pull the first argument of EVERY fetch as raw source text, and classify
+# it. Anything that is not a string literal starting with a local path is a
+# FAILURE, not a pass -- if a future fetch builds its URL some other way, this
+# breaks and someone has to look at it.
+
+
+def js_call_first_args(js, callee):
+    """Raw source text of the first argument of every `callee(...)` call."""
+    out = []
+    for match in re.finditer(r"\b" + re.escape(callee) + r"\s*\(", js):
+        i, depth = match.end(), 0
+        start = i
+        while i < len(js):
+            ch = js[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                break
+            i += 1
+        out.append(js[start:i].strip())
+    return out
+
+
+LOCAL_PREFIXES = ("/ui/", "/chat/")
+fetch_args = js_call_first_args(STATIC_JS, "fetch")
+expect(len(fetch_args) == 3,
+       f"every fetch in app.js is accounted for: the chat turn, the clip "
+       f"re-check and the workspace fragment ({len(fetch_args)} found)")
+for arg in fetch_args:
+    literal = re.match(r"""^["'`]([^"'`]*)""", arg)
+    expect(literal is not None,
+           f"fetch's first argument BEGINS with a string literal, so its "
+           f"destination can actually be checked: {arg[:70]!r}")
+    if literal:
+        expect(literal.group(1).startswith(LOCAL_PREFIXES),
+               f"fetch targets a local path ({' or '.join(LOCAL_PREFIXES)}): "
+               f"{literal.group(1)!r}")
+
+# Other ways to leave the machine, none of which the fetch scan would see.
+for escape_hatch in ["XMLHttpRequest", "sendBeacon", "EventSource", "WebSocket",
+                     "new URL(", "importScripts", "navigator.geolocation",
+                     "document.domain"]:
+    expect(escape_hatch not in STATIC_JS,
+           f"app.js has no {escape_hatch!r} -- one fetch helper is the only way "
+           f"out, and it is checked above")
+expect(not re.search(r"""["'`]//[a-z0-9]""", STATIC_JS, re.I),
+       "no protocol-relative URL (`//host/...`), which is external despite "
+       "having no scheme")
+expect("src=" not in STATIC_JS or not re.search(
+           r"""src\s*=\s*["'`](?!/ui/)""", STATIC_JS),
+       "any src assigned in JS is a local /ui/ path")
+
 checklist_html = dashboard._manual_checklist_html()
 expect('<input type="checkbox">' in checklist_html, "the manual checklist uses plain checkboxes")
 expect("checked" not in checklist_html, "no checklist box is EVER pre-ticked")
@@ -1197,6 +1263,29 @@ def tabbed_region(html_text):
     return "" if start == -1 else html_text[start:]
 
 
+def js_function_src(js, name):
+    """One JS function's source, by brace matching.
+
+    Deliberately not `split(next thing I expect to follow it)`: that is how the
+    initTabs extraction silently grew to swallow the whole of initShell the
+    moment a function was inserted between them, turning two live assertions
+    into failures about code they were never meant to cover. Brace matching
+    cannot drift when a neighbour appears.
+    """
+    marker = "function " + name + "("
+    start = js.index(marker)
+    depth, i = 0, js.index("{", start)
+    while i < len(js):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return js[start:i + 1]
+        i += 1
+    raise AssertionError(f"unbalanced braces extracting {name}")
+
+
 # string.Template substitutes inside an HTML comment exactly as it does inside
 # markup. A placeholder named in a template's own explanatory comment therefore
 # duplicates that whole panel into the comment, ahead of the real one -- which
@@ -1371,28 +1460,191 @@ if client is not None:
     expect("never posts, submits, uploads or schedules" in notready_html,
            "...and still states the boundary")
 
-    # ---- increment 4 is deliberately NOT built -----------------------------
+    # ---- increment 4: fragment navigation, and how it is SCOPED ------------
     #
-    # Look for the navigation APIs themselves, NOT for the word "fragment".
-    # Banning the bare substring failed on two innocuous comments -- one in
-    # app.js about the `partial` body, one in dashboard.py about escaping HTML
-    # fragments -- i.e. it fired on prose that had nothing to do with
-    # navigation. The same trap as banning a word that the honest explanation
-    # has to use. If you loosen this, loosen it toward MORE precise APIs, not
-    # back to a substring.
-    for api in ["pushState", "replaceState", "popstate", "initShell",
-                "fragment=1", "history."]:
-        expect(api not in STATIC_JS,
-               f"no fragment-navigation code shipped: {api!r} is absent "
-               f"(increment 4 is out of scope)")
-    expect(re.search(r"fetch\([^)]*fragment", STATIC_JS) is None,
-           "no fetch anywhere asks for a page fragment")
-    expect(STATIC_JS.count("fetch(") == 2,
-           f"exactly the two pre-existing fetches remain -- the chat turn and the "
-           f"clip re-check ({STATIC_JS.count('fetch(')})")
-    r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}?fragment=1")
-    expect(r.status_code == 200 and "<html" in r.text.lower(),
-           "?fragment=1 is not a thing: the route still returns the whole page")
+    # This block previously asserted the OPPOSITE -- that no navigation code
+    # existed -- because increment 4 was out of scope. The user has since
+    # approved it, so the premise is reversed and the assertions with it. What
+    # is deliberately kept is the shape of the check: name the real navigation
+    # APIs, never the bare substring "fragment". Banning that substring fired
+    # on two innocuous comments (one in app.js about the `partial` body, one in
+    # dashboard.py about escaping HTML fragments) -- the same trap as banning a
+    # word the honest explanation has to use.
+    for api in ["pushState", "popstate", "initShell", "fragment=1"]:
+        expect(api in STATIC_JS,
+               f"fragment navigation is present: {api!r} shipped")
+    expect("replaceState" not in STATIC_JS,
+           "history is only ever PUSHED, never silently rewritten under the "
+           "user -- a replaced entry is a back button that does not go back")
+
+    _shell_src = js_function_src(STATIC_JS, "initShell")
+    _href_src = js_function_src(STATIC_JS, "isWorkspaceHref")
+
+    # Enhancement, not replacement: nothing is prevented until the target has
+    # been recognised, and every failure path ends in a real navigation.
+    expect("preventDefault" in _shell_src, "clicks are intercepted...")
+    expect(_shell_src.index("isWorkspaceHref") < _shell_src.index("preventDefault"),
+           "...but ONLY after the href is recognised, so an unrecognised link "
+           "is still followed normally")
+    expect("window.location.href = href" in _shell_src,
+           "the catch-all falls through to an ordinary navigation, so a failed "
+           "swap still lands the user on the page the link named")
+    expect(".catch(" in _shell_src, "every failure path is caught")
+    expect("res.ok" in _shell_src and "content-type" in _shell_src,
+           "a non-2xx or a non-HTML body is a failure, not something to inject")
+    expect("window.location.reload" in _shell_src,
+           "a popstate to somewhere unrecognised reloads rather than guessing")
+
+    # The swap must not re-render a verdict. It injects the server's own HTML.
+    expect("renderReport" not in _shell_src and "renderComplianceEntry" not in _shell_src,
+           "the swap NEVER re-renders compliance client-side -- it injects the "
+           "server-rendered column verbatim, so there is no second renderer to "
+           "drift from the first")
+
+    # Scoping: same campaign only. A rail link to another campaign is a
+    # different conversation and must stay a full load.
+    expect("campaignId" in _href_src,
+           "a swappable href is checked against THIS campaign, not just against "
+           "a URL shape")
+    # The anchoring lives in the two module constants the function reads, so
+    # assert it there rather than demanding a duplicated literal inside it.
+    expect('WORKSPACE_PREFIX = "/ui/campaigns/"' in STATIC_JS,
+           "the allowlist prefix is a local path")
+    expect(re.search(r"WORKSPACE_HREF\s*=\s*\n?\s*/\^\\/ui\\/campaigns\\/", STATIC_JS),
+           "the allowlist regex is ANCHORED (^) at /ui/campaigns/, so a URL that "
+           "merely contains that path cannot pass")
+    expect("$/" in STATIC_JS.split("WORKSPACE_HREF")[1].split(";")[0],
+           "...and anchored at the end too, so nothing can be appended to a "
+           "matching path")
+    expect("WORKSPACE_PREFIX" in _href_src and "WORKSPACE_HREF" in _href_src,
+           "the function actually uses both anchors")
+
+    # pushState pushes the link's own href -- every state stays addressable.
+    expect(re.search(r"history\.pushState\([^)]*,\s*\"\"\s*,\s*href\s*\)", _shell_src),
+           "pushState pushes EXACTLY the href the link named, so the URL always "
+           "matches what the server would render for it")
+
+    # ---- the fragment route -------------------------------------------------
+    frag_campaign = client.get(f"/ui/campaigns/{CAMPAIGN_ID}?fragment=1")
+    frag_clip = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01?fragment=1")
+    frag_compare = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/compare?fragment=1")
+
+    for name, resp in (("campaign", frag_campaign), ("clip", frag_clip),
+                       ("compare", frag_compare)):
+        expect(resp.status_code == 200, f"{name} fragment is 200 ({resp.status_code})")
+        expect("<html" not in resp.text.lower() and "<body" not in resp.text.lower(),
+               f"{name} fragment is a fragment, not a whole document")
+        expect('class="rail"' not in resp.text,
+               f"{name} fragment does not re-send the rail")
+        expect('id="provider-banner"' not in resp.text,
+               f"{name} fragment does not re-send the chat column -- that is "
+               f"precisely why #provider-banner survives a swap")
+        expect('id="chat-form"' not in resp.text,
+               f"{name} fragment does not re-send the composer")
+        expect(resp.text.lstrip().startswith('<header class="context-head"'),
+               f"{name} fragment is the context column and starts with its head")
+
+    # THE identity check: the fragment is not a second rendering of the column,
+    # it IS the string the full page interpolates. Byte-for-byte, or the two
+    # paths can drift and one of them will eventually draw a MANUAL differently.
+    def context_column(html_text):
+        opener = '<section class="context-col">'
+        start = html_text.find(opener)
+        if start == -1:
+            return ""
+        return html_text[start + len(opener):html_text.rfind("</section>\n\n</div>")]
+
+    for name, full_text, frag in (("campaign", campaign_html, frag_campaign),
+                                  ("clip", clip_html, frag_clip),
+                                  ("compare", compare_html, frag_compare)):
+        embedded = context_column(full_text).strip()
+        expect(embedded != "", f"{name}: the full page's context column was found")
+        expect(embedded == frag.text.strip(),
+               f"{name}: the fragment is BYTE-IDENTICAL to the context column "
+               f"the full page load renders")
+
+    # And specifically the compliance panel, isolated, on both paths.
+    def compliance_block(html_text):
+        start = html_text.find('<section class="card" id="compliance-panel">')
+        return "" if start == -1 else html_text[start:html_text.find('id="preview"', start)]
+
+    full_block = compliance_block(clip_html)
+    frag_block = compliance_block(frag_clip.text)
+    expect(full_block != "", "the full page has a compliance panel to compare")
+    expect(full_block == frag_block,
+           "the compliance panel is byte-identical between a full load and a "
+           "fragment swap")
+    expect(dashboard.MANUAL_LEGEND in frag_block,
+           "the swapped-in panel carries the MANUAL legend")
+    expect("st-pass" not in compliance_block(
+               client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_02"
+                          "?fragment=1").text),
+           "an unverified clip's fragment shows no pass pill -- report == null "
+           "still renders unverified through a swap")
+
+    # The pinning rule holds inside a fragment too.
+    expect('id="compliance-panel"' not in tabbed_region(frag_clip.text),
+           "fragment: compliance is still pinned, not tabbed")
+    expect('class="rollup"' in frag_clip.text
+           and 'class="rollup"' not in tabbed_region(frag_clip.text),
+           "fragment: the rollup counts are still outside the tabs")
+    expect(frag_clip.text.count('class="tab-panel active"') == 1,
+           "fragment: exactly one tab panel starts active")
+
+    # The chat column is campaign-scoped, and a not-ready campaign has no
+    # composer at all. The fragment says which it is so the client can refuse
+    # to keep a mismatched chat column.
+    expect('data-chat-ready="1"' in frag_clip.text,
+           "a runnable campaign's fragment says a composer belongs here")
+    notready_frag = client.get("/ui/campaigns/second-camp?fragment=1")
+    expect(notready_frag.status_code == 200
+           and 'data-chat-ready="0"' in notready_frag.text,
+           "a not-ready campaign's fragment says a composer does NOT belong "
+           "here, so a swap into it cannot leave a chat box over a campaign "
+           "that answers 409")
+
+    # Error paths ignore ?fragment=1 and keep their real status, so the client
+    # sees !res.ok and falls through to a real navigation.
+    for url, want in [("/ui/campaigns/does-not-exist?fragment=1", 404),
+                      ("/ui/campaigns/_template?fragment=1", 422),
+                      (f"/ui/campaigns/{CAMPAIGN_ID}/clips/evil.mp4?fragment=1", 422),
+                      (f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_99?fragment=1", 404),
+                      ("/ui/campaigns/second-camp/compare?fragment=1", 409)]:
+        expect(client.get(url).status_code == want,
+               f"{url} keeps its real status ({want}), so a swap falls through "
+               f"to a normal navigation instead of injecting an error")
+
+    expect(client.get(f"/ui/campaigns/{CAMPAIGN_ID}").text
+           != client.get(f"/ui/campaigns/{CAMPAIGN_ID}?fragment=1").text,
+           "?fragment=1 really does return something different from the page")
+
+    # ---- what the fragment cannot carry structurally ------------------------
+    #
+    # The grid variant lives on .workspace, outside the column, so it has to
+    # travel as data. It was missed on the first pass: a swap into compare kept
+    # the clip view's narrower column and CLIPPED the signal table -- the same
+    # URL rendering differently depending on how you arrived. Found in a
+    # screenshot, so pin it here.
+    expect('data-workspace-class="compare-workspace"' in frag_compare.text,
+           "the compare fragment carries its grid variant, so a swap widens the "
+           "column exactly as a full load does")
+    expect('data-workspace-class=""' in frag_clip.text
+           and 'data-workspace-class=""' in frag_campaign.text,
+           "a clip/campaign fragment carries the default (empty) grid variant, "
+           "so a swap BACK from compare narrows the column again")
+    for name, full_text, frag in (("campaign", campaign_html, frag_campaign),
+                                  ("clip", clip_html, frag_clip),
+                                  ("compare", compare_html, frag_compare)):
+        declared = re.search(r'data-workspace-class="([^"]*)"', frag.text).group(1)
+        on_page = re.search(r'<div class="workspace ([^"]*)"', full_text).group(1)
+        expect(declared == on_page.strip(),
+               f"{name}: the class the fragment declares ({declared!r}) is the "
+               f"one the full page actually puts on .workspace ({on_page.strip()!r})")
+
+    _shell_apply = js_function_src(STATIC_JS, "initShell")
+    expect("data-workspace-class" in _shell_apply,
+           "the swap applies the declared grid variant rather than leaving the "
+           "previous page's")
 
     # Placeholder sweep, extended to the two views the original list did not
     # cover. safe_substitute leaves unknown placeholders in place, and the shell
@@ -1411,7 +1663,7 @@ if client is not None:
 print("\n=== app.js: tabs swap classes, and the clip id comes from #preview ===")
 # ==========================================================================
 
-_tabs_src = STATIC_JS.split("function initTabs(")[1].split("\ndocument.addEventListener")[0]
+_tabs_src = js_function_src(STATIC_JS, "initTabs")
 expect("fetch" not in _tabs_src,
        "initTabs makes NO network call -- every panel is already in the document")
 expect("innerHTML" not in _tabs_src,
@@ -1435,6 +1687,35 @@ document.querySelector = function () { return null; };
 out.fromRoot = currentClipId({dataset: {campaignId: "a", clipId: "candidate_01"}});
 out.empty = currentClipId({dataset: {campaignId: "a", clipId: ""}});
 out.noDataset = currentClipId({});
+
+/* --- the swap allowlist, EXECUTED rather than grepped -------------------- */
+var allow = {};
+[
+  ["/ui/campaigns/acme", "same campaign root"],
+  ["/ui/campaigns/acme/compare", "same campaign compare"],
+  ["/ui/campaigns/acme/clips/candidate_01", "same campaign clip"],
+  ["/ui/campaigns/acme/clips/candidate_003", "3-digit clip id"]
+].forEach(function (pair) { allow[pair[1]] = isWorkspaceHref(pair[0], "acme"); });
+var deny = {};
+[
+  ["/ui/campaigns/other", "a DIFFERENT campaign"],
+  ["/ui/campaigns/acme-2", "a campaign whose id merely starts the same"],
+  ["/ui/campaigns/acme/clips/candidate_01/video", "the raw video file"],
+  ["/ui/campaigns/acme/clips/evil.mp4", "a malformed clip id"],
+  ["/ui/campaigns/new", "the intake form"],
+  ["/ui/campaigns", "the campaign list"],
+  ["/chat/acme", "the chat endpoint"],
+  ["/ui/api/campaigns/acme/clips/candidate_01", "the JSON API"],
+  ["https://evil.example/ui/campaigns/acme", "an absolute external URL"],
+  ["//evil.example/ui/campaigns/acme", "a protocol-relative URL"],
+  ["/ui/campaigns/acme/../../etc", "a traversal attempt"],
+  ["/ui/campaigns/acme?x=1", "a query string"],
+  ["/ui/campaigns/acme#frag", "a hash"],
+  ["", "an empty href"]
+].forEach(function (pair) { deny[pair[1]] = isWorkspaceHref(pair[0], "acme"); });
+out.allow = allow;
+out.deny = deny;
+out.noCampaign = isWorkspaceHref("/ui/campaigns/acme", "");
 console.log(JSON.stringify(out));
 """
     harness2 = tmp / "js_harness_clipid.js"
@@ -1458,6 +1739,17 @@ console.log(JSON.stringify(out));
         expect(js2["empty"] == "" and js2["noDataset"] == "",
                "JS: no clip on screen and none on the element means no refresh, "
                "not a crash")
+
+        # ---- the swap allowlist, executed ------------------------------
+        for what, got in js2["allow"].items():
+            expect(got is True, f"JS: a swap is allowed for {what}")
+        for what, got in js2["deny"].items():
+            expect(got is False,
+                   f"JS: a swap is REFUSED for {what} -- it falls through to an "
+                   f"ordinary navigation instead")
+        expect(js2["noCampaign"] is False,
+               "JS: with no campaign bound to the chat panel, nothing is "
+               "swappable at all")
 
 
 # ==========================================================================

@@ -88,6 +88,39 @@ Two other edge bugs shared a cause worth remembering:
   from the rail's border. **A selector that matches nothing fails quietly;
   assert the selector against the markup.**
 
+## Fragment navigation, and why two `data-` attributes are load-bearing
+
+Moving between a campaign, its comparison table and its clips swaps only the
+context column; the chat panel is never unmounted, so a half-typed message and
+the provider banner both survive. Rail links are deliberately **outside** the
+enhanced region — a different campaign is a different conversation, and it gets
+a full navigation.
+
+The divergence risk is closed structurally, not by discipline.
+`_workspace_response()` builds the context column **once**: a full load
+interpolates that string into `workspace.html`, and `?fragment=1` returns the
+same string with nothing around it. There is no second rendering that could
+drift, and tests assert byte-identity for all three views plus the isolated
+compliance panel.
+
+- **`data-workspace-class`** exists because of a bug that no test could have
+  found. The grid variant (`compare-workspace`, which is wider) lives on the
+  `.workspace` div — *outside* the context column — so a fragment could not
+  carry it structurally. Swapping into compare kept the clip view's narrower
+  grid and clipped the signal table at `SCENE_DENSIT…`. The same URL rendered
+  differently depending on how you arrived, which is exactly what pushing the
+  real URL promises will not happen. The fragment now declares its grid variant
+  and the swap applies it; a test asserts the declared class is the one the
+  full page actually puts on `.workspace`.
+- **`data-chat-ready`** lets the swap detect a chat-availability mismatch and
+  fall back to a full navigation rather than leaving a stale panel.
+
+Every failure path — non-2xx, network error, non-HTML body, missing container,
+chat mismatch — ends in `window.location.href = href`. `preventDefault` fires
+only *after* the target is recognised, so an unrecognised link is never
+swallowed. `replaceState` is banned by test: history is only ever pushed, since
+a replaced entry is a back button that does not go back.
+
 ## The wordmark
 
 Inline SVG, `fill="currentColor"`, 5×7 pixel-brick letterforms drawn for this
