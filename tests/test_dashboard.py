@@ -1460,6 +1460,239 @@ console.log(JSON.stringify(out));
                "not a crash")
 
 
+# ==========================================================================
+print("\n=== stylesheet + wordmark: the UI polish pass (Phase 5) ===")
+# ==========================================================================
+#
+# CSS cannot be reviewed by reading it, and these are not a substitute for a
+# screenshot. What they DO pin down is the small number of structural
+# properties that a later edit could quietly undo, each of which was a real
+# defect found in a rendered page rather than a style preference:
+#
+#   * `input {width:100%}` applied to checkboxes and radios (a measured 7px
+#     overflow on the "Clear chat history" row),
+#   * a column whose horizontal inset was owned by each child, so any child
+#     without its own padding sat on the column's border,
+#   * `.rail-item a`, a descendant selector for markup that emits
+#     `<a class="rail-item">` -- the padding, hover and active state were all
+#     dropped silently,
+#   * and, the one with teeth: NOTHING that can express a compliance verdict
+#     may carry a transition or an animation.
+
+_CSS_PATH = Path(dashboard.__file__).parent / "webui" / "static" / "app.css"
+CSS = _CSS_PATH.read_text(encoding="utf-8")
+BASE_HTML = (Path(dashboard.__file__).parent / "webui" / "templates" / "base.html").read_text(
+    encoding="utf-8"
+)
+
+
+def css_rules(text):
+    """[(selector, declarations)]. @media wrappers are unwrapped, not parsed --
+    dropping the `@media ... {` opener leaves a stray `}` that produces a chunk
+    with no `{`, which is skipped below."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"@media[^{]*\{", "", text)
+    out = []
+    for chunk in text.split("}"):
+        if "{" not in chunk:
+            continue
+        selector, decls = chunk.split("{", 1)
+        selector = " ".join(selector.split())
+        if selector.startswith("@") or not selector:
+            continue
+        out.append((selector, decls))
+    return out
+
+
+def decls_of(text):
+    """[(property, value)] for one declaration block."""
+    return [(p, v.strip()) for p, v in re.findall(r"([a-z-]+)\s*:\s*([^;]+)", text)]
+
+
+def animates(block):
+    """True if this block turns motion ON.
+
+    Deliberately NOT `re.search(r"transition:\\s*(?!none)")`: `\\s*` backtracks
+    to zero width, the lookahead then sits on the space before "none", and
+    every `transition: none` rule in the file reads as animated. That bug made
+    the freeze rule itself fail this check on the first run.
+    """
+    return any(p in ("transition", "animation") and not v.startswith("none")
+               for p, v in decls_of(block))
+
+
+def freezes(block):
+    return any(p == "transition" and v.startswith("none") and "!important" in v
+               for p, v in decls_of(block))
+
+
+RULES = css_rules(CSS)
+# Selector questions are asked of the CODE, never of the comments: this file
+# explains the very selectors it had to stop using, so a substring check
+# against the raw text would match the explanation and not the bug.
+CSS_CODE = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
+expect(len(RULES) > 60, f"the CSS parser actually parsed the stylesheet ({len(RULES)} rules)")
+expect("--acid" in CSS_CODE and ".st-manual" in CSS_CODE,
+       "comment-stripping left the actual rules intact")
+
+# ---- offline and self-contained ------------------------------------------
+for name, text in (("app.css", CSS), ("base.html", BASE_HTML)):
+    expect("http://" not in text and "https://" not in text,
+           f"{name} fetches nothing off this machine")
+    expect("@import" not in text and "@font-face" not in text and "fonts.g" not in text,
+           f"{name} pulls in no web font -- the tool runs offline")
+
+# ---- the wordmark is inline SVG, restylable, not an image or a font -------
+expect("<svg" in BASE_HTML and "</svg>" in BASE_HTML,
+       "the wordmark is inline SVG in the document")
+expect('fill="currentColor"' in BASE_HTML,
+       "the wordmark paints with currentColor, so CSS can recolour it -- the "
+       "thing a raster logo could not do")
+expect("<img" not in BASE_HTML, "no raster image is used for the brand")
+expect("Press Start" not in BASE_HTML and "Press Start" not in CSS,
+       "no pixel web font was smuggled in alongside it")
+expect('class="visually-hidden"' in BASE_HTML and "Clipper Agent" in BASE_HTML,
+       "the brand link still has a real accessible name in text")
+expect('aria-hidden="true"' in BASE_HTML,
+       "the decorative SVG is hidden from assistive tech, so the name is not "
+       "announced twice")
+_mark = re.search(r"\.brand-mark\s*\{[^}]*height:\s*(\d+)px", CSS)
+expect(_mark and 20 <= int(_mark.group(1)) <= 28,
+       f"the wordmark sits in the 22-28px topbar band "
+       f"({_mark.group(1) + 'px' if _mark else 'no height set'})")
+
+# ---- the checkbox/radio width bug ----------------------------------------
+_full_width = [sel for sel, decls in RULES if re.search(r"\bwidth:\s*100%", decls)]
+_input_full = [s for s in _full_width if re.search(r"(^|,\s*)input", s)]
+expect(_input_full, "some input rule still sets width:100% (text fields need it)")
+for sel in _input_full:
+    expect('[type="checkbox"]' in sel and '[type="radio"]' in sel,
+           f"the width:100% input rule excludes checkboxes and radios: {sel!r}")
+_toggle = [decls for sel, decls in RULES if 'input[type="checkbox"]' in sel]
+expect(any(re.search(r"width:\s*\d+px", d) for d in _toggle),
+       "checkboxes get an explicit pixel width instead of inheriting a stretch")
+
+# ---- the gutter is owned by the column, not by each child -----------------
+expect(".workspace .chat-panel > *" in CSS,
+       "the chat column declares its horizontal inset ONCE, for every child")
+expect(".workspace .context-col > *" in CSS,
+       "the context column declares its horizontal inset ONCE, for every child")
+
+
+def sets_horizontal(block):
+    """Any property that touches the horizontal axis, including a shorthand --
+    `margin: 0` resets left and right just as surely as `margin: 0 8px` does,
+    so both count."""
+    for prop, _value in decls_of(block):
+        if prop in ("padding", "margin", "padding-left", "padding-right",
+                    "margin-left", "margin-right"):
+            return prop
+    return ""
+
+
+# Every OTHER rule targeting a direct child of the chat panel must leave the
+# horizontal axis alone. This is the invariant, not the two instances of it
+# that happened to be visible in a screenshot.
+for sel, decls in RULES:
+    for part in [p.strip() for p in sel.split(",")]:
+        if not part.startswith(".workspace .chat-panel >") or part.endswith("> *"):
+            continue
+        offender = sets_horizontal(decls)
+        expect(not offender,
+               f"{part!r} sets no horizontal spacing of its own ({offender!r}) -- "
+               f"the column owns the gutter, or the next child added without one "
+               f"lands on the border again")
+for name in (".turns", ".chat-form", ".provider-banner"):
+    for sel, decls in RULES:
+        if any(p.strip() == name for p in sel.split(",")):
+            offender = sets_horizontal(decls)
+            expect(not offender,
+                   f"{name} sets no horizontal spacing of its own ({offender!r})")
+
+# ---- the rail selector matches the markup it is written for ---------------
+_rail_html = dashboard.campaign_rail_html(CAMPAIGN_ID)
+expect('<a class="rail-item' in _rail_html,
+       "the rail item IS the anchor, not a wrapper around one")
+expect("<li" not in _rail_html, "...and there is no list item in between")
+expect(not any(".rail-item a" in s for s, _ in RULES),
+       "the CSS does not style `.rail-item a`, a descendant this markup never "
+       "emits -- that selector silently dropped the rail's padding, hover and "
+       "active state")
+_rail_item = [d for s, d in RULES if any(p.strip() == ".rail-item" for p in s.split(","))]
+expect(any("padding" in d for d in _rail_item),
+       "the rail item itself carries the padding")
+expect(any(".rail-item.active" in s or ".rail-item:hover" in s for s, _ in RULES),
+       "the rail item itself carries the hover/active treatment")
+_rail_w = re.search(r"--rail-w:\s*(\d+)px", CSS)
+expect(_rail_w and int(_rail_w.group(1)) <= 220,
+       f"the rail is narrow ({_rail_w.group(1) + 'px' if _rail_w else 'unset'})")
+
+# ---- chat is the dominant column -----------------------------------------
+_ws = re.search(
+    r"\.workspace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*([\d.]+)fr\)\s*"
+    r"minmax\(0,\s*([\d.]+)fr\)", CSS)
+expect(_ws and float(_ws.group(1)) > float(_ws.group(2)),
+       f"the chat column gets a LARGER share than the context column "
+       f"({_ws.groups() if _ws else 'not found'})")
+
+# ---- motion --------------------------------------------------------------
+#
+# The rule: nothing that can express or contain a PASS / FAIL / MANUAL /
+# UNVERIFIED state may transition or animate. A verdict that fades in is a
+# verdict that arrives late.
+COMPLIANCE_SELECTORS = [
+    ".pill", ".verdict", ".report", ".report-table", ".rollup", ".badges",
+    ".entry", "#compliance-panel", ".legend", ".violations", ".check-message",
+    ".st-pass", ".st-fail", ".st-manual", ".st-unknown",
+    ".es-clean", ".es-violations", ".es-unverified",
+]
+_animated = [(s, d) for s, d in RULES if animates(d)]
+expect(_animated,
+       f"something in the stylesheet IS animated -- otherwise the checks below "
+       f"pass vacuously ({len(_animated)} rules)")
+for sel, _decls in _animated:
+    for part in [p.strip() for p in sel.split(",")]:
+        for bad in COMPLIANCE_SELECTORS:
+            expect(bad not in part,
+                   f"no transition/animation touches {bad} (found on {part!r}) -- "
+                   f"compliance state changes instantly, always")
+
+_frozen = " || ".join(s for s, d in RULES if freezes(d))
+for bad in COMPLIANCE_SELECTORS:
+    expect(bad in _frozen,
+           f"{bad} is named in the unconditional freeze rule, so a transition "
+           f"added higher up the file cannot leak into it")
+
+_speed = re.search(r"--speed:\s*(\d+)ms", CSS)
+expect(_speed and 150 <= int(_speed.group(1)) <= 250,
+       f"the interaction duration is 150-250ms "
+       f"({_speed.group(1) + 'ms' if _speed else 'unset'})")
+expect("prefers-reduced-motion" in CSS,
+       "the reduced-motion escape hatch is still there")
+expect(CSS.rindex("prefers-reduced-motion") > CSS.rindex("transition: background-color"),
+       "the reduced-motion override comes AFTER the transitions it turns off, "
+       "so it actually wins")
+
+# The compliance-bearing cards get a shadow on hover and never a transform:
+# the badge you are reading must not move under the pointer.
+for sel, decls in RULES:
+    if ".clip-card:hover" in sel or ".campaign-card:hover" in sel:
+        expect("transform" not in decls,
+               f"{sel!r} does not move on hover -- it carries compliance badges")
+
+# ---- the industrial identity survived the restructure --------------------
+expect("border-radius" not in CSS_CODE, "still zero border-radius everywhere")
+for shadow in re.findall(r"box-shadow:\s*([^;]+);", CSS_CODE):
+    parts = shadow.split()
+    expect(len(parts) >= 3 and parts[2] == "0",
+           f"box-shadow is a hard offset with NO blur (print, not glow): {shadow!r}")
+expect("--acid:    #d6f84c" in CSS or "--acid: #d6f84c" in CSS,
+       "the acid token is unchanged")
+expect("Cascadia Mono" in CSS, "the mono display face is unchanged")
+expect("MANUAL is never styled as success" in CSS,
+       "the stylesheet still documents why MANUAL is not green")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")

@@ -9,7 +9,13 @@
    winning row); it is never the substrate behind dense verdict tables, where a
    full-bleed accent fatigues the eye that has to read them carefully.
 
-   No web fonts: the tool runs offline and stays self-contained. */
+   Information hierarchy borrowed from a chat tool: a NARROW rail, then the
+   refine-by-chat column as the dominant element, then the context column. What
+   is borrowed is the hierarchy and the spacing discipline, not the theme — the
+   mono display face, the hard ink rules and the zero radius all stay.
+
+   No web fonts: the tool runs offline and stays self-contained. The wordmark is
+   inline SVG in base.html for the same reason. */
 
 :root {
   --acid:    #d6f84c;  /* signature field. Chrome only. */
@@ -37,6 +43,19 @@
           "SFMono-Regular", Consolas, "Courier New", monospace;
   --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system,
           "Helvetica Neue", Arial, sans-serif;
+
+  /* Layout metrics. `--gutter` is the ONE horizontal inset inside a column;
+     see the gutter block further down for why it is owned by the column and
+     not by each child. */
+  --gutter: 24px;
+  --rail-w: 206px;
+  --topbar-h: 44px;     /* 22px wordmark + 2x10px padding + 2px rule */
+  --chrome-h: 88px;     /* topbar + footer, for the full-height chat column */
+  --chat-measure: 700px; /* chat content stops widening past this */
+
+  /* Motion. Fast, small, and never applied to a verdict — see "motion". */
+  --speed: 170ms;
+  --ease:  cubic-bezier(0.2, 0.7, 0.3, 1);
 }
 
 * { box-sizing: border-box; }
@@ -79,20 +98,28 @@ code, .mono, pre { font-family: var(--mono); }
 
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 
+/* Text that exists for screen readers only. Used for the wordmark's name: the
+   SVG is aria-hidden, so this is what the brand link is actually called. */
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+
 /* ---- chrome ------------------------------------------------------------ */
 
 .topbar {
-  display: flex; align-items: center; gap: 18px;
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
   padding: 10px 18px; background: var(--acid); border-bottom: var(--rule);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { font-weight: 700; text-decoration: none; color: var(--ink);
-         letter-spacing: -0.02em; text-transform: uppercase; }
-.brand::before {
-  content: "C"; display: inline-grid; place-items: center;
-  width: 22px; height: 22px; margin-right: 9px; vertical-align: -5px;
-  background: var(--ink); color: var(--acid); font-size: 13px;
-}
+/* The wordmark is inline SVG using currentColor, so it is a CSS colour like
+   every other bit of ink here — no web font (the tool is offline by design)
+   and no raster image (which could not be restyled). */
+.brand { display: inline-flex; align-items: center; text-decoration: none;
+         color: var(--ink); }
+.brand:hover { background: transparent; color: var(--ink); opacity: 0.72; }
+.brand-mark { height: 22px; width: auto; display: block; }
+
 .nav a { margin-right: 14px; text-decoration: none; font-size: 11px;
          letter-spacing: 0.1em; text-transform: uppercase; }
 .nav a.active { background: var(--ink); color: var(--acid); padding: 3px 8px; }
@@ -103,10 +130,13 @@ code, .mono, pre { font-family: var(--mono); }
    still never be seen. */
 .topbar .chrome-review { margin-left: 0; font-size: 11px; letter-spacing: 0.06em;
                          text-transform: uppercase; }
-@media (max-width: 1000px) { .topbar .chrome-review { display: none; } }
+/* The wordmark is wider than the old text brand, so the SECOND standing
+   sentence steps aside earlier than it used to. It is still in the footer of
+   every page, and the no-posting sentence beside it never hides. */
+@media (max-width: 1280px) { .topbar .chrome-review { display: none; } }
 
-.main { max-width: 1100px; margin: 0 auto; padding: 20px; }
-.main.wide { max-width: none; padding: 0; }
+.main { max-width: 1100px; margin: 0 auto; padding: 26px 24px; }
+.main.wide { max-width: none; padding: 0; display: flex; flex-direction: column; }
 .page-head h1 { margin: 12px 0 4px; }
 
 .footer {
@@ -148,9 +178,30 @@ code, .mono, pre { font-family: var(--mono); }
 .btn-small { padding: 4px 10px; font-size: 10px; }
 
 button, input, textarea, select { font-family: var(--mono); }
-input, textarea, select {
+
+/* A bare <button> used to fall through to the browser's own chrome, which is
+   the one rounded, shaded thing on the page. Same solid ink block as .btn. */
+button {
+  border: var(--rule); background: var(--ink); color: var(--acid);
+  padding: 9px 16px; font-size: 11px; letter-spacing: 0.09em;
+  text-transform: uppercase; font-weight: 700; cursor: pointer;
+}
+button:hover { background: var(--acid); color: var(--ink); }
+
+/* `width: 100%` used to be set on `input` wholesale. That also hit checkboxes
+   and radios: a checkbox stretched to the full width of its form pushes its own
+   label text past the column edge (a measured 7px overflow on the "Clear chat
+   history" row) and floats the box in a field of empty space. Sized controls
+   only, and the toggles get an explicit small size instead. */
+input:not([type="checkbox"]):not([type="radio"]), textarea, select {
   background: var(--paper); color: var(--ink); border: var(--rule);
   padding: 8px 10px; font-size: 13px; width: 100%;
+}
+/* Every label that wraps one of these is a flex row with its own gap
+   (.reset, .checklist label, .mark-options label), so the control carries no
+   margin of its own — one source for the spacing instead of two that add up. */
+input[type="checkbox"], input[type="radio"] {
+  width: 15px; height: 15px; flex: 0 0 auto; margin: 0; accent-color: var(--ink);
 }
 
 /* ---- status pills. The tri-state is load-bearing. ---------------------- */
@@ -182,13 +233,24 @@ input, textarea, select {
    round MANUAL up into a pass is precisely what this element exists to stop. */
 .verdict {
   display: flex; flex-wrap: wrap; align-items: stretch; gap: 0;
-  border: var(--rule); margin: 0 0 12px; background: var(--ink);
+  border: var(--rule); margin: 0 0 12px;
+  /* Paper, NOT ink. The cells carry their own backgrounds, and this container
+     only shows through in the gap left when the summary wraps to its own line
+     — as an ink background that reads as a black bar hanging off the badge.
+     Paper makes the wrap invisible instead of looking like a rendering fault. */
+  background: var(--paper);
 }
 .verdict .pill { border: 0; padding: 8px 12px; font-size: 11px; }
 .verdict .summary {
   font-family: var(--mono); font-size: 12px; padding: 8px 12px;
   background: var(--paper); color: var(--ink); flex: 1 1 auto;
-  letter-spacing: 0.03em; border-left: var(--rule);
+  letter-spacing: 0.03em;
+  /* The divider follows the summary: a left rule when it sits beside the
+     badge, a top rule once it has wrapped underneath it. */
+  border-left: var(--rule);
+}
+@media (max-width: 1500px) {
+  .verdict .summary { border-left: 0; border-top: var(--rule); flex-basis: 100%; }
 }
 
 /* ---- tables ------------------------------------------------------------ */
@@ -237,77 +299,161 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
 
 /* ---- shell: rail / chat / context -------------------------------------- */
 
-.shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); }
+.shell { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); }
 /* The rail is the recessed substrate, not the accent. In the reference the
    sidebar is the quiet grey and the acid belongs to the data panels; putting
    acid here instead made a mostly-empty field shout louder than the verdicts
-   it sits next to, which is the wrong thing to be loudest on this page. */
-.rail { background: var(--paper-2); border-right: var(--rule); padding: 14px 0;
-        display: flex; flex-direction: column; gap: 10px; }
-.rail-head { padding: 0 14px; font-family: var(--mono); font-size: 10px;
-             letter-spacing: 0.12em; text-transform: uppercase; }
-.rail-new { margin: 0 14px; }
-.rail-list { list-style: none; margin: 0; padding: 0; border-top: var(--hair); }
-.rail-item { border-bottom: var(--hair); }
-.rail-item a { display: block; padding: 9px 14px; text-decoration: none; }
-.rail-item a:hover, .rail-item.active a { background: var(--ink); color: var(--acid); }
+   it sits next to, which is the wrong thing to be loudest on this page.
+   It is also deliberately NARROW: it is a list of names and one button, and
+   every pixel it does not take belongs to the chat column beside it. */
+.rail { background: var(--paper-2); border-right: var(--rule); padding: 16px 0;
+        display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.rail-head { padding: 0 var(--gutter); display: flex; flex-direction: column;
+             align-items: stretch; gap: 9px; }
+.rail-new { text-align: center; }
+.rail-all { font-family: var(--mono); font-size: 10px; letter-spacing: 0.1em;
+            text-transform: uppercase; color: var(--muted); }
+.rail-list { display: block; margin: 0; padding: 0; border-top: var(--hair); }
+
+/* The rail item IS the anchor — `campaign_rail_html` emits
+   `<a class="rail-item">`, not `<li class="rail-item"><a>`. These rules used to
+   be written as `.rail-item a`, a descendant that does not exist, so the
+   padding, the hover and the active highlight were all silently dropped and the
+   name sat 1px from the rail's border. Selector must match the markup. */
+.rail-item { display: block; padding: 10px var(--gutter); border-bottom: var(--hair);
+             text-decoration: none; color: var(--ink); }
+.rail-item:hover, .rail-item.active { background: var(--ink); color: var(--acid); }
 .rail-name { display: block; font-size: 13px; font-weight: 700; letter-spacing: -0.01em; }
 .rail-id { display: block; font-size: 10px; letter-spacing: 0.08em; opacity: 0.72; }
-.rail-note, .rail-foot, .rail-all { padding: 0 14px; font-size: 11px; color: var(--muted); }
-.rail-empty { padding: 0 14px; font-size: 12px; font-style: italic; }
-.rail-foot, .rail-all { margin-top: auto; }
+.rail-item .rail-id { color: inherit; }
+.rail-item .rail-note { display: block; padding: 0; font-size: 10px;
+                        font-style: italic; opacity: 0.72; color: inherit; }
+.rail-note, .rail-foot { padding: 0 var(--gutter); font-size: 11px; color: var(--muted); }
+.rail-empty { padding: 0 var(--gutter); font-size: 12px; font-style: italic; }
+.rail-foot { margin-top: auto; line-height: 1.45; }
 
-.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
-.compare-workspace { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
-.chat-col { border-right: var(--rule); display: flex; flex-direction: column;
-            min-width: 0; background: var(--paper); }
-.context-col { min-width: 0; background: var(--paper-2); padding-bottom: 20px; }
-.context-head { padding: 16px 18px; border-bottom: var(--rule); background: var(--paper); }
-.context-col > .card, .context-col > section { margin: 16px 18px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+             flex: 1 0 auto; min-height: calc(100vh - var(--chrome-h)); }
+/* The comparison table is the substance of that page, so it keeps the larger
+   share — the chat column is still wider than it was. */
+.compare-workspace { grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); }
+
+/* The chat column is the dominant element: widest share, full viewport height,
+   its own scroll, composer anchored at the bottom where it is always reachable.
+   The DIVIDER between the columns lives on the context column's left edge, not
+   on this one's right edge — a sticky column stops at the fold, and the rule
+   has to run the whole height of the document. */
+.chat-col { display: flex; flex-direction: column; min-width: 0;
+            background: var(--paper);
+            position: sticky; top: var(--topbar-h); align-self: start;
+            height: calc(100vh - var(--chrome-h)); }
+.context-col { min-width: 0; background: var(--paper-2); border-left: var(--rule);
+               padding-bottom: 26px; }
+.context-head { border-bottom: var(--rule); background: var(--paper); }
+
+/* ---- gutters: the column owns its inset, children only space vertically --
+ *
+ * The bug this replaces: every child of a column carried its own horizontal
+ * padding, so any child that did not — the standing boundary sentence at the
+ * foot of the chat panel, the panel's own intro paragraph — sat flush against
+ * the column's 2px border. Two instances were visible in a screenshot; fixing
+ * those two would have left the next one to be found the same way. So the
+ * gutter is declared ONCE per column and no child may set a horizontal value.
+ *
+ * Chat column: PADDING, so the composer's top rule still runs edge to edge.
+ * The max() also caps the measure — past --chat-measure the extra width turns
+ * into margin rather than longer lines.
+ * Context column: MARGIN, because its children are bordered cards and padding
+ * would put the inset inside the border instead of around it.
+ *
+ * Two class selectors so these beat `.card`/`.turns`/`.tabs` on specificity
+ * rather than on source order.
+ */
+.workspace .chat-panel > * {
+  padding-left:  max(var(--gutter), (100% - var(--chat-measure)) / 2);
+  padding-right: max(var(--gutter), (100% - var(--chat-measure)) / 2);
+}
+.workspace .chat-col > .card,
+.workspace .context-col > * { margin-left: var(--gutter); margin-right: var(--gutter); }
+/* Full-bleed exceptions: their own rule is the column divider. */
+.workspace .context-col > .context-head {
+  margin-left: 0; margin-right: 0; padding: 20px var(--gutter);
+}
 
 /* ---- chat -------------------------------------------------------------- */
 
-.sidebar { display: flex; flex-direction: column; min-height: 0; }
-.sidebar > h2 { padding: 16px 18px 0; }
-.chat-placeholder { padding: 0 18px; }
-.turns { flex: 1 1 auto; overflow-y: auto; padding: 12px 18px; min-height: 120px; }
-.turn { border: var(--hair); padding: 10px; margin: 0 0 10px; background: var(--paper); }
+.sidebar { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+/* Children of the chat panel set VERTICAL longhands only -- never a `margin`
+   or `padding` shorthand, which would reset the horizontal axis the column
+   owns. A test enforces it. */
+.workspace .chat-panel > h2 { padding-top: 20px; margin-bottom: 8px; }
+.workspace .chat-panel > .hint { margin-top: 0; margin-bottom: 14px; }
+.turns { flex: 1 1 auto; overflow-y: auto; padding-top: 6px; padding-bottom: 18px;
+         min-height: 140px; }
+.turn { border: var(--hair); padding: 12px; margin: 0 0 12px; background: var(--paper); }
 .turn.you { background: var(--acid); }
 .prose { white-space: pre-wrap; }
 .disclaimer, .rollup-note { font-family: var(--mono); font-size: 11px;
   letter-spacing: 0.03em; color: var(--muted); }
-.chat-form { border-top: var(--rule); padding: 12px 18px; background: var(--paper); }
-.chat-form .reset { font-size: 12px; margin: 8px 0; display: block; }
-.provider-banner { margin: 0 18px 10px; }
-.provider-banner:empty { display: none; margin: 0; }
+
+/* The composer. Textarea on its own row, then the history checkbox and Send
+   sharing the row beneath it. */
+.chat-form { border-top: var(--rule); padding-top: 16px; padding-bottom: 18px;
+             background: var(--paper);
+             display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.chat-form textarea { flex: 1 1 100%; min-height: 92px; resize: vertical;
+                      font-size: 14px; line-height: 1.5; }
+.chat-form .reset { flex: 1 1 240px; display: flex; align-items: flex-start;
+                    gap: 9px; font-size: 12px; line-height: 1.4; margin: 0;
+                    color: var(--muted); }
+.chat-form .reset input { margin-top: 2px; }
+.chat-form button { flex: 0 0 auto; margin-left: auto; padding: 12px 26px;
+                    font-size: 12px; }
+.provider-banner { margin-top: 0; margin-bottom: 10px; }
+.provider-banner:empty { display: none; margin-bottom: 0; }
 .toolcall { font-family: var(--mono); font-size: 11px; border-top: var(--hair);
             padding-top: 6px; margin-top: 6px; color: var(--muted); }
 .after-tool-failed { border-left: 4px solid var(--manual); padding-left: 8px; }
+/* The standing boundary sentence, ruled off at the foot of the column. */
+.workspace .chat-panel > .boundary {
+  border-top: var(--hair); padding-top: 12px; padding-bottom: 16px;
+  margin-top: 0; margin-bottom: 0; font-size: 11px; letter-spacing: 0.04em;
+}
 .not-ready { padding: 0 18px 18px; }
 
 /* ---- tabs -------------------------------------------------------------- */
 
-.tabs { display: flex; flex-wrap: wrap; margin: 16px 18px 0;
+.tabs { display: flex; flex-wrap: wrap; margin-top: 18px; margin-bottom: 0;
         border: var(--rule); background: var(--ink); }
-.tab { flex: 1 1 auto; padding: 9px 12px; border: 0; border-right: var(--hair);
+.tab { flex: 1 1 auto; padding: 10px 12px; border: 0; border-right: var(--hair);
        background: var(--paper); color: var(--ink); font-size: 10px;
        letter-spacing: 0.08em; text-transform: uppercase; font-weight: 700;
        cursor: pointer; }
 .tab:last-child { border-right: 0; }
-.tab.active { background: var(--ink); color: var(--acid); }
+/* Acid on hover, matching `a:hover` — the established chrome behaviour for
+   "you can click this". A tab label carries no verdict, so the accent is
+   chrome here, not a status. */
+.tab:hover { background: var(--acid); color: var(--ink); }
+.tab.active, .tab.active:hover { background: var(--ink); color: var(--acid); }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
 
 /* ---- misc -------------------------------------------------------------- */
 
-.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 .campaign-card, .clip-card { border: var(--rule); padding: 14px; background: var(--paper); }
 .rollup, .badges { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
 .violations { color: var(--fail); font-weight: 700; font-size: 13px; }
 .issues .issue-error { border-left: 6px solid var(--hazard); padding-left: 10px; }
 .issues .issue-warning { border-left: 6px solid var(--manual); padding-left: 10px; }
-.checklist li { margin: 5px 0; }
-.marks .mark-options { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+/* No bullet: the checkbox IS the marker, and a disc beside it read as a second
+   one. The boxes stay plain and unticked -- that part is not cosmetic. */
+.checklist ul { list-style: none; margin: 0; padding: 0; }
+.checklist li { margin: 10px 0; }
+.checklist label { display: flex; align-items: flex-start; gap: 9px; }
+.marks .mark-options { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+.marks .mark-options label { display: inline-flex; align-items: center; gap: 7px; }
+.marks input[type="text"] { margin: 10px 0; }
 .mark-approved { background: var(--acid); color: var(--ink); }
 .mark-rejected { background: var(--fail); color: #fff; border-color: var(--fail); }
 .note, .req { font-size: 13px; }
@@ -318,11 +464,60 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
                 font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; }
 video { width: 100%; border: var(--rule); background: var(--ink); display: block; }
 
+/* ---- motion ------------------------------------------------------------
+ *
+ * Fast and small: one duration, one curve, on the things you press. Hover and
+ * press states for buttons, tabs, rail items and candidate cards.
+ *
+ * COMPLIANCE STATE NEVER ANIMATES. Verdict pills, the report table, the pinned
+ * panel and the rollup counts all change instantly. A verdict that fades in is
+ * a verdict that arrives late, and anything that softens a FAIL is the one
+ * thing this UI must not do. The freeze rule below is unconditional and sits
+ * after every transition in this file, so a rule added higher up cannot leak
+ * into a verdict.
+ *
+ * Note what the cards get: candidate and campaign cards CARRY compliance
+ * badges, so they never move. They take a hard offset shadow — no blur, in
+ * keeping with the print direction — and the text you are reading stays
+ * exactly where it was. Only chrome that carries no verdict (buttons, tabs,
+ * rail items) gets the 1px press travel.
+ */
+.btn, button, .tab, .rail-item, .campaign-card, .clip-card,
+.sig-glossary .sig-doc summary, .nav a {
+  transition: background-color var(--speed) var(--ease),
+              color var(--speed) var(--ease),
+              border-color var(--speed) var(--ease),
+              box-shadow var(--speed) var(--ease),
+              opacity var(--speed) var(--ease),
+              transform var(--speed) var(--ease);
+}
+.btn:active, button:active, .tab:active { transform: translateY(1px); }
+.rail-item:active { transform: translateX(2px); }
+.campaign-card:hover, .clip-card:hover { box-shadow: 5px 5px 0 var(--ink); }
+.brand { transition: opacity var(--speed) var(--ease); }
+
+/* The freeze. Every element that can express or contain a PASS / FAIL /
+   MANUAL / UNVERIFIED state, and everything inside it. */
+.pill, .verdict, .verdict *, .report, .report *, .report-table, .report-table *,
+.rollup, .rollup *, .badges, .badges *, .entry, .entry *,
+#compliance-panel, #compliance-panel *, .legend, .violations, .check-message,
+.st-pass, .st-fail, .st-manual, .st-unknown,
+.es-clean, .es-violations, .es-unverified {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* ---- responsive -------------------------------------------------------- */
+
 @media (max-width: 1100px) {
   .shell { grid-template-columns: 1fr; }
   .rail { border-right: 0; border-bottom: var(--rule); }
-  .workspace, .compare-workspace { grid-template-columns: 1fr; }
-  .chat-col { border-right: 0; border-bottom: var(--rule); }
+  .workspace, .compare-workspace { grid-template-columns: 1fr; min-height: 0; }
+  /* One column: the chat can no longer be a sticky pane beside anything, and
+     pinning it would cover the compliance panel underneath it. */
+  .chat-col { position: static; height: auto; border-bottom: var(--rule); }
+  .context-col { border-left: 0; }
+  .turns { max-height: 60vh; }
 }
 
 @media (prefers-reduced-motion: reduce) {

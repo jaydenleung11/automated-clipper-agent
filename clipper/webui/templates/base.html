@@ -12,7 +12,25 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/ui/campaigns">Clipper Agent</a>
+  <!-- The wordmark is INLINE SVG on purpose, and the reasons are all
+       constraints this project already has:
+
+         * not a web font. The tool runs offline and stays self-contained, so a
+           Google Fonts request is out (see DESIGN-NOTES.md, "No web fonts").
+         * not a bitmap. A PNG could not be recoloured from CSS, and every
+           other bit of ink on this page is a token.
+         * inline rather than referenced as an external file, because an SVG
+           loaded that way cannot inherit currentColor from its host.
+
+       Letterforms are drawn on a 5x7 grid with a mortar gap between bricks -
+       built for this tool, not traced from anything. The SVG is aria-hidden and
+       the link's accessible name comes from the .visually-hidden span. -->
+  <a class="brand" href="/ui/campaigns">
+    <svg class="brand-mark" viewBox="0 0 296 28" aria-hidden="true" focusable="false">
+      <path fill="currentColor" d="M4 0h3.5v3.5h-3.5zM8 0h3.5v3.5h-3.5zM12 0h3.5v3.5h-3.5zM0 4h3.5v3.5h-3.5zM16 4h3.5v3.5h-3.5zM0 8h3.5v3.5h-3.5zM0 12h3.5v3.5h-3.5zM0 16h3.5v3.5h-3.5zM0 20h3.5v3.5h-3.5zM16 20h3.5v3.5h-3.5zM4 24h3.5v3.5h-3.5zM8 24h3.5v3.5h-3.5zM12 24h3.5v3.5h-3.5zM24 0h3.5v3.5h-3.5zM24 4h3.5v3.5h-3.5zM24 8h3.5v3.5h-3.5zM24 12h3.5v3.5h-3.5zM24 16h3.5v3.5h-3.5zM24 20h3.5v3.5h-3.5zM24 24h3.5v3.5h-3.5zM28 24h3.5v3.5h-3.5zM32 24h3.5v3.5h-3.5zM36 24h3.5v3.5h-3.5zM40 24h3.5v3.5h-3.5zM48 0h3.5v3.5h-3.5zM52 0h3.5v3.5h-3.5zM56 0h3.5v3.5h-3.5zM60 0h3.5v3.5h-3.5zM64 0h3.5v3.5h-3.5zM56 4h3.5v3.5h-3.5zM56 8h3.5v3.5h-3.5zM56 12h3.5v3.5h-3.5zM56 16h3.5v3.5h-3.5zM56 20h3.5v3.5h-3.5zM48 24h3.5v3.5h-3.5zM52 24h3.5v3.5h-3.5zM56 24h3.5v3.5h-3.5zM60 24h3.5v3.5h-3.5zM64 24h3.5v3.5h-3.5zM72 0h3.5v3.5h-3.5zM76 0h3.5v3.5h-3.5zM80 0h3.5v3.5h-3.5zM84 0h3.5v3.5h-3.5zM72 4h3.5v3.5h-3.5zM88 4h3.5v3.5h-3.5zM72 8h3.5v3.5h-3.5zM88 8h3.5v3.5h-3.5zM72 12h3.5v3.5h-3.5zM76 12h3.5v3.5h-3.5zM80 12h3.5v3.5h-3.5zM84 12h3.5v3.5h-3.5zM72 16h3.5v3.5h-3.5zM72 20h3.5v3.5h-3.5zM72 24h3.5v3.5h-3.5zM96 0h3.5v3.5h-3.5zM100 0h3.5v3.5h-3.5zM104 0h3.5v3.5h-3.5zM108 0h3.5v3.5h-3.5zM96 4h3.5v3.5h-3.5zM112 4h3.5v3.5h-3.5zM96 8h3.5v3.5h-3.5zM112 8h3.5v3.5h-3.5zM96 12h3.5v3.5h-3.5zM100 12h3.5v3.5h-3.5zM104 12h3.5v3.5h-3.5zM108 12h3.5v3.5h-3.5zM96 16h3.5v3.5h-3.5zM96 20h3.5v3.5h-3.5zM96 24h3.5v3.5h-3.5zM120 0h3.5v3.5h-3.5zM124 0h3.5v3.5h-3.5zM128 0h3.5v3.5h-3.5zM132 0h3.5v3.5h-3.5zM136 0h3.5v3.5h-3.5zM120 4h3.5v3.5h-3.5zM120 8h3.5v3.5h-3.5zM120 12h3.5v3.5h-3.5zM124 12h3.5v3.5h-3.5zM128 12h3.5v3.5h-3.5zM132 12h3.5v3.5h-3.5zM120 16h3.5v3.5h-3.5zM120 20h3.5v3.5h-3.5zM120 24h3.5v3.5h-3.5zM124 24h3.5v3.5h-3.5zM128 24h3.5v3.5h-3.5zM132 24h3.5v3.5h-3.5zM136 24h3.5v3.5h-3.5zM144 0h3.5v3.5h-3.5zM148 0h3.5v3.5h-3.5zM152 0h3.5v3.5h-3.5zM156 0h3.5v3.5h-3.5zM144 4h3.5v3.5h-3.5zM160 4h3.5v3.5h-3.5zM144 8h3.5v3.5h-3.5zM160 8h3.5v3.5h-3.5zM144 12h3.5v3.5h-3.5zM148 12h3.5v3.5h-3.5zM152 12h3.5v3.5h-3.5zM156 12h3.5v3.5h-3.5zM144 16h3.5v3.5h-3.5zM152 16h3.5v3.5h-3.5zM144 20h3.5v3.5h-3.5zM156 20h3.5v3.5h-3.5zM144 24h3.5v3.5h-3.5zM160 24h3.5v3.5h-3.5zM184 0h3.5v3.5h-3.5zM188 0h3.5v3.5h-3.5zM192 0h3.5v3.5h-3.5zM180 4h3.5v3.5h-3.5zM196 4h3.5v3.5h-3.5zM180 8h3.5v3.5h-3.5zM196 8h3.5v3.5h-3.5zM180 12h3.5v3.5h-3.5zM184 12h3.5v3.5h-3.5zM188 12h3.5v3.5h-3.5zM192 12h3.5v3.5h-3.5zM196 12h3.5v3.5h-3.5zM180 16h3.5v3.5h-3.5zM196 16h3.5v3.5h-3.5zM180 20h3.5v3.5h-3.5zM196 20h3.5v3.5h-3.5zM180 24h3.5v3.5h-3.5zM196 24h3.5v3.5h-3.5zM208 0h3.5v3.5h-3.5zM212 0h3.5v3.5h-3.5zM216 0h3.5v3.5h-3.5zM204 4h3.5v3.5h-3.5zM220 4h3.5v3.5h-3.5zM204 8h3.5v3.5h-3.5zM204 12h3.5v3.5h-3.5zM212 12h3.5v3.5h-3.5zM216 12h3.5v3.5h-3.5zM220 12h3.5v3.5h-3.5zM204 16h3.5v3.5h-3.5zM220 16h3.5v3.5h-3.5zM204 20h3.5v3.5h-3.5zM220 20h3.5v3.5h-3.5zM208 24h3.5v3.5h-3.5zM212 24h3.5v3.5h-3.5zM216 24h3.5v3.5h-3.5zM220 24h3.5v3.5h-3.5zM228 0h3.5v3.5h-3.5zM232 0h3.5v3.5h-3.5zM236 0h3.5v3.5h-3.5zM240 0h3.5v3.5h-3.5zM244 0h3.5v3.5h-3.5zM228 4h3.5v3.5h-3.5zM228 8h3.5v3.5h-3.5zM228 12h3.5v3.5h-3.5zM232 12h3.5v3.5h-3.5zM236 12h3.5v3.5h-3.5zM240 12h3.5v3.5h-3.5zM228 16h3.5v3.5h-3.5zM228 20h3.5v3.5h-3.5zM228 24h3.5v3.5h-3.5zM232 24h3.5v3.5h-3.5zM236 24h3.5v3.5h-3.5zM240 24h3.5v3.5h-3.5zM244 24h3.5v3.5h-3.5zM252 0h3.5v3.5h-3.5zM268 0h3.5v3.5h-3.5zM252 4h3.5v3.5h-3.5zM256 4h3.5v3.5h-3.5zM268 4h3.5v3.5h-3.5zM252 8h3.5v3.5h-3.5zM256 8h3.5v3.5h-3.5zM268 8h3.5v3.5h-3.5zM252 12h3.5v3.5h-3.5zM260 12h3.5v3.5h-3.5zM268 12h3.5v3.5h-3.5zM252 16h3.5v3.5h-3.5zM264 16h3.5v3.5h-3.5zM268 16h3.5v3.5h-3.5zM252 20h3.5v3.5h-3.5zM264 20h3.5v3.5h-3.5zM268 20h3.5v3.5h-3.5zM252 24h3.5v3.5h-3.5zM268 24h3.5v3.5h-3.5zM276 0h3.5v3.5h-3.5zM280 0h3.5v3.5h-3.5zM284 0h3.5v3.5h-3.5zM288 0h3.5v3.5h-3.5zM292 0h3.5v3.5h-3.5zM284 4h3.5v3.5h-3.5zM284 8h3.5v3.5h-3.5zM284 12h3.5v3.5h-3.5zM284 16h3.5v3.5h-3.5zM284 20h3.5v3.5h-3.5zM284 24h3.5v3.5h-3.5z"/>
+    </svg>
+    <span class="visually-hidden">Clipper Agent</span>
+  </a>
   <nav class="nav">${nav}</nav>
   <span class="boundary">Local tool. It never posts, submits, uploads or schedules anything.</span>
   <span class="boundary chrome-review">Human review is always the final step.</span>
