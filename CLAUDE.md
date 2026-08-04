@@ -267,6 +267,40 @@ verdict as a pass.
   (Agent-Reach or similar) for this pipeline — ban-risk and ToS concerns, kept
   separate from this project deliberately.
 
+## Deliberately REJECTED — do not "helpfully" add these back
+
+Neither of these is an unfinished feature. Both were considered, understood, and
+turned down for a specific correctness reason. Adding either one back would
+reintroduce a bug this project has already fixed elsewhere, so treat a request
+for them as a request to revisit the reasoning first — not as a to-do.
+
+- **No compliance badge in the sidebar rail.** A rail badge has to be a summary
+  — one pill, pass or fail — and summarising is exactly what collapses MANUAL
+  into looking like a pass. That is the same failure mode the tri-state
+  `required_text_burned` exists to prevent, one layer up: a compact UI element
+  quietly lying by omission. The full, honest rollup stays on `/ui/campaigns`,
+  where there is room to show violating / unverified / manual-outstanding
+  distinctly. It is also why the rail deliberately does not call
+  `build_campaign_view` (an ffprobe per clip per campaign on every page load),
+  but cost is the lesser reason — the honesty argument stands on its own.
+  **If sidebar information density becomes a real problem, the fix is a better
+  rollup on `/ui/campaigns`, not a summarised badge in the rail.**
+
+- **Turn-by-turn compliance replay is EXCLUDED, not deferred.** Showing a past
+  turn's verdict beside a clip that has been edited again since would display a
+  stale badge as though it were current. That is the identical failure mode the
+  `status`/`report` coupling fix prevents, moved along the timeline: a cached
+  verdict presented as current is a **correctness bug, not a missing feature**.
+  Note the persisted `chat_history.json` holds OpenAI-shaped messages, not
+  rendered `compliance[]` entries, so any replay would be a reconstruction —
+  which makes it easier, not harder, to get subtly wrong.
+  If historical compliance information is ever wanted, it must be **prose**
+  describing what happened at that point ("at turn 3 this clip passed duration
+  and failed required on-screen text"), carrying the standing disclaimer, and
+  pointing at the pinned panel for the current verdict. **Never a badge, pill,
+  or status component that looks live.** Do not build it as one under any future
+  request unless this constraint is explicitly revisited and changed on purpose.
+
 ## Known gaps / not yet verified
 - **Transcript-driven caption path: now VALIDATED against real speech (2026-08-03),
   and it FOUND A REAL BUG.** Method: Windows SAPI generated genuine spoken audio

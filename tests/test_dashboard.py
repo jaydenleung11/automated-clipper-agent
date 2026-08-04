@@ -1202,14 +1202,41 @@ def tabbed_region(html_text):
 # duplicates that whole panel into the comment, ahead of the real one -- which
 # put a second, unmaintained copy of live compliance markup on the page and was
 # invisible in a browser. Structural, so assert it structurally.
-for _tpl in sorted((Path(dashboard.__file__).parent / "webui" / "templates").glob("*.html")):
+#
+# SCOPE: this guard sweeps every .html under the clipper package, not just
+# webui/templates/. It also asserts below that `string.Template` is still only
+# constructed where we think it is -- because widening the file glob alone
+# would not help if a future call site rendered templates kept somewhere else
+# entirely. If that assertion fails, extend this guard to cover the new call
+# site's templates rather than just updating the expected set.
+_PKG_ROOT = Path(dashboard.__file__).parent
+_swept = sorted(_PKG_ROOT.rglob("*.html"))
+expect(_swept, "the template sweep actually found files (a silent zero would pass vacuously)")
+for _tpl in _swept:
     _text = _tpl.read_text(encoding="utf-8")
     _in_comments = "".join(re.findall(r"<!--.*?-->", _text, flags=re.S))
     _named = re.findall(r"\$\{[A-Za-z_]+\}", _in_comments)
     expect(not _named,
-           f"{_tpl.name}: no ${{placeholder}} is named inside an HTML comment -- "
-           f"safe_substitute would duplicate that panel into the comment "
-           f"({_named})")
+           f"{_tpl.relative_to(_PKG_ROOT)}: no ${{placeholder}} is named inside an "
+           f"HTML comment -- safe_substitute would duplicate that panel into the "
+           f"comment ({_named})")
+
+# Self-invalidating half of the guard: if string.Template gains a call site we
+# do not know about, the sweep above may no longer be covering everything it
+# renders. Fail loudly rather than silently protecting less than it claims.
+_TEMPLATE_USERS = {"dashboard.py"}
+_found_users = {
+    p.name
+    for p in _PKG_ROOT.rglob("*.py")
+    if re.search(r"\bstring\.Template\s*\(|\bfrom\s+string\s+import\s+Template\b",
+                 p.read_text(encoding="utf-8"))
+}
+expect(
+    _found_users == _TEMPLATE_USERS,
+    f"string.Template is only constructed in {sorted(_TEMPLATE_USERS)}; found "
+    f"{sorted(_found_users)}. A new call site may render templates this guard "
+    f"does not sweep -- extend the guard, then update this expected set.",
+)
 
 
 if client is not None:
