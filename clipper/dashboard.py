@@ -24,12 +24,33 @@ What this module deliberately does NOT have, permanently:
   are plain, always start unticked, and are never inferred from a compliance
   result.
 
+Layout: a persistent left rail of campaigns, a centre column that is the CHAT
+panel, and a right context column holding everything else. Two structural rules
+hold the safety properties in place across that layout:
+
+* the chat panel is `_chat_sidebar_html()` re-placed, not rewritten. It keeps
+  `class="sidebar"` and `data-campaign-id` (app.js's bootstrap selector) and it
+  keeps `#provider-banner` INSIDE itself. `renderProvider()` returns silently
+  when that element is missing, so moving the banner into shared chrome would
+  turn provider-fallback reporting off with no error anywhere -- a silent
+  downgrade inside the mechanism built to make downgrades visible.
+* anything that can carry a FAIL / MANUAL / UNVERIFIED state is PINNED above
+  the tab strip, never tabbed: the compliance panel on a clip, and the rollup
+  counts on both workspaces. Tabs only ever hold panels that cannot express a
+  failing verdict. Every tab panel is server-rendered into the same response;
+  switching tabs is a class swap, never a fetch, so no verdict is ever
+  re-rendered client-side from anything but what the server sent.
+
 Design notes:
 
 * No Jinja2 and no python-multipart, so the UI adds zero dependencies. Page
   shells are `string.Template` files under `webui/templates/`; the dynamic
   fragments are built here with `html.escape`. Forms post
   `application/x-www-form-urlencoded`, which Starlette parses natively.
+* The rail is names only. It deliberately does NOT call
+  `campaign_view_cached`: that runs `check_requirement_compliance` (an ffprobe
+  per clip), and putting it in chrome would make every page load pay the list
+  page's cost. The cross-campaign rollup stays on `/ui/campaigns`.
 * `candidates.json` is only ever read through `report.read_candidates_json`,
   reached via `tools.CampaignSession`. There is no second reader here.
 * Compliance verdicts on the *list* page are memoised against a stat
@@ -171,13 +192,24 @@ def page(
     nav: str = "",
     status: int = 200,
     wide: bool = False,
+    rail: Optional[str] = None,
 ) -> HTMLResponse:
+    """Wrap a body in the shell.
+
+    `rail=None` means "build the default rail with nothing marked active".
+    Deliberately not `rail=""`: a call site that forgets the argument then still
+    gets a working rail, and `${rail}` can never survive `safe_substitute` as a
+    literal on a served page.
+    """
+    if rail is None:
+        rail = campaign_rail_html("")
     html_text = render(
         "base.html",
         title=esc(title),
         body=body,
         banners=banners,
         nav=nav,
+        rail=rail,
         main_class="main wide" if wide else "main",
     )
     return HTMLResponse(html_text, status_code=status)
@@ -262,6 +294,97 @@ def open_session(campaign_dir: Path) -> tuple[Optional[CampaignSession], str]:
         return None, str(exc)
     except Exception as exc:  # noqa: BLE001 - a broken campaign must not 500 the list
         return None, f"{type(exc).__name__}: {exc}"
+
+
+# --------------------------------------------------------------------------
+# The left rail -- persistent chrome on every page
+# --------------------------------------------------------------------------
+
+# Display names only, keyed on brief.md's own stat fingerprint. This exists
+# because nothing else gives a campaign's NAME without paying for its verdicts:
+# build_campaign_view runs check_requirement_compliance (ffprobe) per clip, and
+# the rail is rendered on every single page.
+_rail_name_cache: dict[str, tuple[Any, str]] = {}
+
+
+def _campaign_display_name(campaign_dir: Path) -> str:
+    brief_path = campaign_dir / "brief.md"
+    try:
+        st = brief_path.stat()
+        stamp: Any = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return campaign_dir.name
+
+    key = str(campaign_dir)
+    cached = _rail_name_cache.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+
+    name = campaign_dir.name
+    try:
+        brief, _ = parse_brief(campaign_dir)
+        if brief is not None and brief.campaign_name:
+            name = brief.campaign_name
+    except Exception:  # noqa: BLE001 - a broken brief must not 500 every page
+        name = campaign_dir.name
+    _rail_name_cache[key] = (stamp, name)
+    return name
+
+
+def campaign_rail_html(active_id: str = "") -> str:
+    """The campaign list that sits beside every page.
+
+    Names only, on purpose. No compliance badge appears here: a rolled-up badge
+    in permanent chrome is how MANUAL ends up reading as a pass, and each real
+    verdict costs an ffprobe per clip. The cross-campaign rollup lives on
+    `/ui/campaigns`, which says so.
+
+    Never raises. This renders inside error pages too, including ones whose
+    campaign id does not resolve, so a broken campaign folder must not be able
+    to turn a clean 404 into a 500.
+    """
+    try:
+        dirs = discover()
+    except Exception:  # noqa: BLE001
+        dirs = []
+
+    items = []
+    for child in dirs:
+        campaign_id = child.name
+        try:
+            name = _campaign_display_name(child)
+            # One stat, and a statement about FILES -- not a compliance claim.
+            has_candidates = (child / "output" / "candidates.json").is_file()
+        except Exception:  # noqa: BLE001
+            name, has_candidates = campaign_id, True
+        active = campaign_id == active_id
+        items.append(
+            f'<a class="rail-item{" active" if active else ""}" '
+            + ('aria-current="page" ' if active else "")
+            + f'href="/ui/campaigns/{esc(campaign_id)}">'
+            f'<span class="rail-name">{esc(name)}</span>'
+            f'<span class="rail-id mono">{esc(campaign_id)}</span>'
+            + (
+                ""
+                if has_candidates
+                else '<span class="rail-note">no candidates yet</span>'
+            )
+            + "</a>"
+        )
+
+    listing = "".join(items) or '<p class="empty rail-empty">No campaigns yet.</p>'
+    return (
+        '<div class="rail-head">'
+        '<a class="btn rail-new" href="/ui/campaigns/new">+ New campaign</a>'
+        '<a class="rail-all" href="/ui/campaigns">All campaigns &amp; status</a>'
+        "</div>"
+        f'<nav class="rail-list">{listing}</nav>'
+        '<p class="rail-foot hint">Names only. Compliance is not summarised here '
+        "&mdash; open a campaign, or use &ldquo;All campaigns &amp; status&rdquo;, "
+        "so a badge in the chrome can never stand in for a real verdict. "
+        "&ldquo;no candidates yet&rdquo; is a fact about files on disk, not a "
+        "compliance result.</p>"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -689,9 +812,124 @@ def _manual_checklist_html() -> str:
     )
 
 
-def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
+def _tabs_html(group: str, items: list[tuple[str, str, str]]) -> tuple[str, str]:
+    """(tab strip, panels) for a context column. First live item is active.
+
+    `items` is (slug, label, panel_html); an empty panel_html drops the tab
+    entirely rather than offering an empty one.
+
+    NOTHING that can express a FAIL / MANUAL / UNVERIFIED verdict is ever passed
+    in here. Those panels are pinned above the strip by the caller, because a
+    tab is a collapsed panel by another name and hiding a failing element behind
+    one by default is exactly what this UI must not do.
+    """
+    live = [(slug, label, body) for slug, label, body in items if body]
+    if not live:
+        return "", ""
+
+    buttons, panels = [], []
+    for index, (slug, label, body) in enumerate(live):
+        panel_id = f"panel-{group}-{slug}"
+        active = " active" if index == 0 else ""
+        buttons.append(
+            f'<button type="button" class="tab{active}" role="tab" '
+            f'aria-selected="{"true" if index == 0 else "false"}" '
+            f'aria-controls="{panel_id}" data-tab-target="{panel_id}">'
+            f"{esc(label)}</button>"
+        )
+        panels.append(
+            f'<section class="tab-panel{active}" id="{panel_id}" role="tabpanel">'
+            f"{body}</section>"
+        )
     return (
-        f'<aside class="sidebar" id="chat" data-campaign-id="{esc(campaign_id)}" '
+        f'<div class="tabs" data-tabs="{esc(group)}" role="tablist">'
+        f'{"".join(buttons)}</div>',
+        f'<div class="tab-panels">{"".join(panels)}</div>',
+    )
+
+
+def _campaign_badges_html(view: "CampaignView") -> str:
+    """Campaign-level rollup pills. One source, used by the list page and the
+    workspace head, so the two can never quote different numbers."""
+    badges = [
+        f'<span class="pill">{len(view.clips)} clip'
+        f'{"" if len(view.clips) == 1 else "s"}</span>',
+        f'<span class="pill">{view.rendered_count} rendered</span>',
+    ]
+    if view.violating:
+        badges.append(f'<span class="pill st-fail">{len(view.violating)} violating</span>')
+    if view.unverified:
+        badges.append(
+            f'<span class="pill st-unknown">{len(view.unverified)} unverified</span>'
+        )
+    if view.manual_outstanding:
+        badges.append(
+            f'<span class="pill st-manual">{view.manual_outstanding} manual '
+            "to confirm</span>"
+        )
+    if view.clips and not view.violating and not view.unverified:
+        badges.append('<span class="pill st-pass">no verified violations</span>')
+    return "".join(badges)
+
+
+def _clip_badges_html(clip: ClipView) -> str:
+    """Clip-level pills. One source, used by the clip card and the clip
+    workspace head -- the head copy is what keeps a failing state on screen
+    whichever tab is open."""
+    status = clip.entry_status
+    badges = [
+        f'<span class="pill {entry_status_class(status)}">'
+        f"{esc(ENTRY_STATUS_LABELS[status])}</span>"
+    ]
+    if clip.violations:
+        badges.append(f'<span class="pill st-fail">{len(clip.violations)} violated</span>')
+    if clip.manual_items:
+        badges.append(f'<span class="pill st-manual">{len(clip.manual_items)} manual</span>')
+    if not clip.check_ok and clip.rendered:
+        badges.append('<span class="pill st-fail">needs your eyes</span>')
+    if not clip.rendered:
+        badges.append('<span class="pill st-unknown">not rendered</span>')
+    if clip.mark:
+        badges.append(
+            f'<span class="pill mark-{esc(clip.mark.get("mark", ""))}">'
+            f'your note: {esc(clip.mark.get("mark", ""))}</span>'
+        )
+    return "".join(badges)
+
+
+def _not_runnable_chat_html(campaign_dir: Path) -> str:
+    """What sits where the composer would, on a campaign with no candidates.
+
+    Deliberately NOT a disabled chat box: `/chat/{campaign_id}` answers 409
+    campaign_not_runnable for this campaign, so a composer here could only ever
+    fail on send. The step that actually comes next takes its place instead.
+    """
+    return (
+        '<section class="card chat-placeholder">'
+        "<h2>Refine by chat</h2>"
+        '<p><span class="pill st-unknown">not ready</span></p>'
+        "<p>There are no candidate clips in this campaign yet, so there is nothing "
+        "to refine and nothing to check. This is the step that comes first.</p>"
+        "<p>Candidate generation runs from the command line, deliberately &mdash; it "
+        "is a long ffmpeg job and this server stays simple. Run:</p>"
+        f'<pre class="cmd">python clipper.py run {esc(campaign_dir)}</pre>'
+        "<p>then reload this page.</p>"
+        '<p class="hint boundary">This tool never posts, submits, uploads or schedules '
+        "anything. When a clip is right, you download it and post it yourself.</p>"
+        "</section>"
+    )
+
+
+def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
+    # NAME AND INNER MARKUP ARE LOAD-BEARING. `class="sidebar"` +
+    # `data-campaign-id` is app.js's bootstrap selector, and every id below is
+    # read by initChat()/renderProvider(). In particular #provider-banner must
+    # stay INSIDE this element: renderProvider() returns silently if it cannot
+    # find it, so hoisting the banner into shared chrome would switch
+    # provider-fallback reporting off without erroring anywhere.
+    return (
+        f'<aside class="sidebar chat-panel" id="chat" '
+        f'data-campaign-id="{esc(campaign_id)}" '
         f'data-clip-id="{esc(clip_id)}">'
         "<h2>Refine by chat</h2>"
         '<p class="hint">Ask for an edit in plain language. Every edit is re-rendered '
@@ -737,28 +975,6 @@ def _issues_html(issues: list[dict]) -> str:
 
 
 def _clip_card_html(campaign_id: str, clip: ClipView) -> str:
-    status = clip.entry_status
-    badges = [
-        f'<span class="pill {entry_status_class(status)}">{esc(ENTRY_STATUS_LABELS[status])}</span>'
-    ]
-    if clip.violations:
-        badges.append(
-            f'<span class="pill st-fail">{len(clip.violations)} violated</span>'
-        )
-    if clip.manual_items:
-        badges.append(
-            f'<span class="pill st-manual">{len(clip.manual_items)} manual</span>'
-        )
-    if not clip.check_ok and clip.rendered:
-        badges.append('<span class="pill st-fail">needs your eyes</span>')
-    if not clip.rendered:
-        badges.append('<span class="pill st-unknown">not rendered</span>')
-    if clip.mark:
-        badges.append(
-            f'<span class="pill mark-{esc(clip.mark.get("mark", ""))}">'
-            f'your note: {esc(clip.mark.get("mark", ""))}</span>'
-        )
-
     violations = (
         '<p class="violations">Violates: ' + esc(", ".join(clip.violations)) + "</p>"
         if clip.violations
@@ -768,7 +984,7 @@ def _clip_card_html(campaign_id: str, clip: ClipView) -> str:
         '<article class="card clip-card">'
         f'<h3><a href="/ui/campaigns/{esc(campaign_id)}/clips/{esc(clip.clip_id)}">'
         f"{esc(clip.clip_id)}</a></h3>"
-        f'<p class="badges">{"".join(badges)}</p>'
+        f'<p class="badges">{_clip_badges_html(clip)}</p>'
         f'<p class="mono">{clip.start:.2f}s &rarr; {clip.end:.2f}s '
         f"({clip.duration:.2f}s) &middot; rev {clip.revision}</p>"
         f'<p class="settings mono">{esc(clip.settings)}</p>'
@@ -1051,32 +1267,12 @@ def campaign_list(refresh: int = 0) -> HTMLResponse:
                     "</article>"
                 )
                 continue
-            badges = [
-                f'<span class="pill">{len(view.clips)} clip'
-                f'{"" if len(view.clips) == 1 else "s"}</span>',
-                f'<span class="pill">{view.rendered_count} rendered</span>',
-            ]
-            if view.violating:
-                badges.append(
-                    f'<span class="pill st-fail">{len(view.violating)} violating</span>'
-                )
-            if view.unverified:
-                badges.append(
-                    f'<span class="pill st-unknown">{len(view.unverified)} unverified</span>'
-                )
-            if view.manual_outstanding:
-                badges.append(
-                    f'<span class="pill st-manual">{view.manual_outstanding} manual '
-                    "to confirm</span>"
-                )
-            if view.clips and not view.violating and not view.unverified:
-                badges.append('<span class="pill st-pass">no verified violations</span>')
             cards.append(
                 '<article class="card campaign-card">'
                 f'<h2><a href="/ui/campaigns/{esc(view.campaign_id)}">'
                 f"{esc(view.name)}</a></h2>"
                 f'<p class="mono">{esc(view.campaign_id)}</p>'
-                f'<p class="badges">{"".join(badges)}</p>'
+                f'<p class="badges">{_campaign_badges_html(view)}</p>'
                 f'<p class="mono">{esc(", ".join(view.target_platforms) or "no target platform set")}</p>'
                 "</article>"
             )
@@ -1308,17 +1504,32 @@ def compare_page(campaign_id: str) -> HTMLResponse:
             hint=f"Run: python clipper.py run {campaign_dir}",
         )
 
+    head = (
+        "<h1>Compare candidates</h1>"
+        f'<p class="mono"><a href="/ui/campaigns/{esc(view.campaign_id)}">'
+        f"{esc(view.name)}</a> &middot; {len(view.clips)} candidate(s), ranked by "
+        "score.</p>"
+        # Rollup counts, on screen here exactly as on the campaign workspace.
+        f'<div class="rollup">{_campaign_badges_html(view)}</div>'
+    )
     body = render(
-        "compare.html",
-        name=esc(view.name),
-        campaign_id=esc(view.campaign_id),
-        table=compare_table_html(view.campaign_id, view.clips),
-        count=str(len(view.clips)),
-        glossary=signal_glossary_html(signal_columns(view.clips)),
+        "workspace.html",
+        workspace_class="compare-workspace",
+        chat=_chat_sidebar_html(view.campaign_id),
+        head=head,
+        # The table carries per-clip compliance badges, so it is pinned rather
+        # than tabbed -- same rule as the compliance panel on a clip.
+        pinned=render(
+            "compare.html",
+            table=compare_table_html(view.campaign_id, view.clips),
+            glossary=signal_glossary_html(signal_columns(view.clips)),
+        ),
+        tabs="",
+        panels="",
     )
     return page(
         f"Compare candidates - {view.name}", body, banners=_env_banners(),
-        nav=_nav("list"), wide=True,
+        nav=_nav("list"), rail=campaign_rail_html(view.campaign_id), wide=True,
     )
 
 
@@ -1334,18 +1545,33 @@ def campaign_page(campaign_id: str) -> HTMLResponse:
         return error_page(404, "Campaign not found", str(exc))
 
     view = build_campaign_view(campaign_dir)
+    rail = campaign_rail_html(view.campaign_id)
 
     if not view.ready:
-        body = (
-            '<section class="card error-card"><h1>' + esc(view.name) + "</h1>"
-            '<p class="pill st-unknown">not ready</p>'
-            f'<pre class="problem">{esc(view.problem)}</pre>'
-            "<p>Candidate generation runs from the command line, deliberately &mdash; "
-            "it is a long ffmpeg job and this server stays simple. Run:</p>"
-            f'<pre class="cmd">python clipper.py run {esc(campaign_dir)}</pre>'
-            "<p>then reload this page.</p></section>"
+        head = (
+            f"<h1>{esc(view.name)}</h1>"
+            f'<p class="mono">{esc(view.campaign_id)} &middot; {esc(view.campaign_dir)}</p>'
+            '<div class="rollup"><span class="pill st-unknown">not ready</span></div>'
+            '<p class="hint rollup-note">No candidate clips exist yet, so nothing '
+            "has been checked. That is not a pass &mdash; it is nothing to check.</p>"
         )
-        return page(view.name, body, banners=_env_banners(), nav=_nav("list"))
+        body = render(
+            "workspace.html",
+            workspace_class="",
+            chat=_not_runnable_chat_html(campaign_dir),
+            head=head,
+            pinned=(
+                '<section class="card error-card">'
+                "<h2>Why this campaign is not ready</h2>"
+                f'<pre class="problem">{esc(view.problem)}</pre></section>'
+            ),
+            tabs="",
+            panels="",
+        )
+        return page(
+            view.name, body, banners=_env_banners(), nav=_nav("list"), rail=rail,
+            wide=True,
+        )
 
     required_rows = "".join(
         f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in view.required.items()
@@ -1365,20 +1591,63 @@ def campaign_page(campaign_id: str) -> HTMLResponse:
         else '<p class="empty">No candidates in this campaign.</p>'
     )
 
-    body = render(
-        "campaign.html",
-        name=esc(view.name),
-        campaign_id=esc(view.campaign_id),
-        campaign_dir=esc(view.campaign_dir),
-        platforms=esc(", ".join(view.target_platforms) or "not specified"),
-        required_rows=required_rows,
-        clips=clips_html,
-        issues=_issues_html(view.issues),
-        notes=notes,
-        checklist=_manual_checklist_html(),
-        sidebar=_chat_sidebar_html(view.campaign_id),
+    head = (
+        f"<h1>{esc(view.name)}</h1>"
+        f'<p class="mono">{esc(view.campaign_id)} &middot; {esc(view.campaign_dir)}</p>'
+        f'<p class="hint">Target platform(s): '
+        f'{esc(", ".join(view.target_platforms) or "not specified")}</p>'
+        # ALWAYS VISIBLE, whichever tab is open. This is what makes tabbing the
+        # clip grid safe: the count of violating / unverified / manual clips
+        # cannot be hidden by switching to another tab.
+        f'<div class="rollup">{_campaign_badges_html(view)}</div>'
+        '<p class="hint rollup-note">These counts stay on screen whichever tab is '
+        "open, so nothing that FAILS or still needs your own confirmation can be "
+        "hidden by switching tabs. MANUAL is not a pass.</p>"
+        f'<p class="head-actions"><a class="btn btn-small" '
+        f'href="/ui/campaigns/{esc(view.campaign_id)}/compare">'
+        "Compare all candidates</a></p>"
     )
-    return page(view.name, body, banners=_env_banners(), nav=_nav("list"), wide=True)
+
+    clips_panel = (
+        '<section class="card"><h2>Clips</h2>'
+        f'<p class="hint"><a class="btn btn-small" '
+        f'href="/ui/campaigns/{esc(view.campaign_id)}/compare">Compare all '
+        "candidates</a> &nbsp;See every candidate ranked side by side with its "
+        "score breakdown.</p>"
+        f"{clips_html}</section>"
+    )
+    brief_panel = (
+        '<section class="card"><h2>REQUIRED brief elements</h2>'
+        f'<table class="kv">{required_rows}</table>'
+        '<p class="hint">Enforced by deterministic Python on every edit, never by '
+        "the model's word.</p></section>"
+        + _issues_html(view.issues)
+        + notes
+    )
+
+    # Clips is the DEFAULT tab on purpose: it is the panel carrying per-clip
+    # compliance badges, so it is the one that must be visible without a click.
+    tabs, panels = _tabs_html(
+        "campaign",
+        [
+            ("clips", "Clips", clips_panel),
+            ("brief", "Brief & REQUIRED elements", brief_panel),
+            ("checklist", "Pre-submission checklist", _manual_checklist_html()),
+        ],
+    )
+
+    body = render(
+        "workspace.html",
+        workspace_class="",
+        chat=_chat_sidebar_html(view.campaign_id),
+        head=head,
+        pinned="",
+        tabs=tabs,
+        panels=panels,
+    )
+    return page(
+        view.name, body, banners=_env_banners(), nav=_nav("list"), rail=rail, wide=True
+    )
 
 
 @router.get(
@@ -1494,30 +1763,91 @@ def clip_page(campaign_id: str, clip_id: str) -> HTMLResponse:
         '<button type="submit">Save my note</button></form></section>'
     )
 
-    body = render(
-        "clip.html",
-        campaign_id=esc(campaign_id),
-        campaign_name=esc(view.name),
-        clip_id=esc(clip_id),
-        preview=preview,
-        compliance=render_clip_compliance(clip),
-        state_rows=state_rows,
-        history_rows=history_rows,
-        provenance_rows=provenance_rows,
+    compare_link = (
+        f'<a class="btn btn-small" href="/ui/campaigns/{esc(campaign_id)}'
+        '/compare">Compare all candidates</a>'
+    )
+
+    head = (
+        f"<h1>{esc(clip_id)}</h1>"
+        f'<p class="mono"><a href="/ui/campaigns/{esc(campaign_id)}">'
+        f"{esc(view.name)}</a></p>"
+        # ALWAYS VISIBLE. The verdict pill sits in the head as well as in the
+        # pinned panel below, so the clip's status is on screen no matter how
+        # far the context column has been scrolled or which tab is open.
+        f'<div class="rollup">{_clip_badges_html(clip)}</div>'
+        '<p class="hint rollup-note">The compliance panel below is pinned: it is '
+        "never behind a tab and never collapsed, so a FAIL or a MANUAL cannot be "
+        "hidden by switching tabs. MANUAL is not a pass.</p>"
+    )
+
+    # PINNED, not tabbed -- this is the panel that can carry FAIL / MANUAL /
+    # UNVERIFIED, and it is rendered verbatim from what the Python check
+    # returned. #compliance-panel and #preview keep their ids because app.js
+    # refreshes both in place after an edit.
+    pinned = (
+        '<section class="card" id="compliance-panel">'
+        "<h2>Compliance &mdash; deterministic Python check</h2>"
+        '<p class="hint">Rendered exactly as the checker returned it. Nothing here '
+        "is inferred from the model's reply, and no state is collapsed or "
+        "hidden.</p>"
+        f"{render_clip_compliance(clip)}</section>"
+        f'<section class="card preview" id="preview" data-clip-id="{esc(clip_id)}">'
+        f"<h2>Preview</h2>{preview}</section>"
+    )
+
+    state_panel = (
+        '<section class="card"><h2>Accumulated edit state</h2>'
+        '<p class="hint">Every edit re-renders from the original source footage '
+        "using these settings, never from the previous render &mdash; so a long "
+        "conversation costs no quality.</p>"
+        f'<table class="kv">{state_rows}</table></section>'
+    )
+    history_panel = (
+        '<section class="card"><h2>Edit history</h2><table class="history">'
+        "<thead><tr><th>When</th><th>Tool</th><th>Summary</th>"
+        "<th>Left violated</th></tr></thead>"
+        f"<tbody>{history_rows}</tbody></table></section>"
+    )
+    why_panel = (
+        '<section class="card"><h2>Why this moment was picked</h2>'
+        f'<table class="kv">{provenance_rows}</table>'
+        f'<p class="hint">{compare_link} &nbsp;See how this candidate\'s score '
+        "compares with the others in this campaign.</p></section>"
         # Same glossary as the comparison view, from the same source of truth.
         # Scoped to the signals THIS clip actually reports.
-        glossary=signal_glossary_html(signal_columns([clip])),
-        compare_link=(
-            f'<a class="btn btn-small" href="/ui/campaigns/{esc(campaign_id)}'
-            '/compare">Compare all candidates</a>'
-        ),
-        quality=quality,
-        transcript=transcript,
-        marks=marks_html,
-        checklist=_manual_checklist_html(),
-        sidebar=_chat_sidebar_html(campaign_id, clip_id),
+        + signal_glossary_html(signal_columns([clip]))
     )
-    return page(f"{clip_id} - {view.name}", body, banners=_env_banners(), nav=_nav("list"), wide=True)
+
+    # Only panels that CANNOT express a failing verdict are tabbed. An absent
+    # transcript or quality block drops its tab rather than offering an empty
+    # one.
+    tabs, panels = _tabs_html(
+        "clip",
+        [
+            ("state", "Edit state", state_panel),
+            ("history", "Edit history", history_panel),
+            ("why", "Why this moment", why_panel),
+            ("transcript", "Transcript", transcript),
+            ("quality", "Quality", quality),
+            ("notes", "My review notes", marks_html),
+            ("checklist", "Pre-submission checklist", _manual_checklist_html()),
+        ],
+    )
+
+    body = render(
+        "workspace.html",
+        workspace_class="",
+        chat=_chat_sidebar_html(campaign_id, clip_id),
+        head=head,
+        pinned=pinned,
+        tabs=tabs,
+        panels=panels,
+    )
+    return page(
+        f"{clip_id} - {view.name}", body, banners=_env_banners(), nav=_nav("list"),
+        rail=campaign_rail_html(campaign_id), wide=True,
+    )
 
 
 def _pretty(value: Any) -> str:

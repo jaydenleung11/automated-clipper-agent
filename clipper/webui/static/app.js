@@ -291,8 +291,25 @@ function renderProvider(root, body) {
   });
 }
 
+/* Which clip the context column is currently showing.
+ *
+ * The chat panel is CAMPAIGN-scoped; the clip on screen beside it is whatever
+ * #preview says it is. Reading the id off the displayed panel rather than off
+ * the chat element keeps "refresh the thing the user is looking at" true, and
+ * falls back to the chat element's own data-clip-id when there is no preview
+ * (the campaign workspace, where it is empty and this correctly no-ops).
+ */
+function currentClipId(root) {
+  const preview = document.querySelector("#preview[data-clip-id]");
+  if (preview) {
+    const shown = preview.getAttribute("data-clip-id");
+    if (shown) return shown;
+  }
+  return (root.dataset && root.dataset.clipId) || "";
+}
+
 function refreshClip(root, clipsChanged) {
-  const clipId = root.dataset.clipId;
+  const clipId = currentClipId(root);
   if (!clipId || !clipsChanged || clipsChanged.indexOf(clipId) === -1) return;
 
   const video = document.querySelector("#preview video");
@@ -413,6 +430,36 @@ function initChat(root) {
   });
 }
 
+/* --- context tabs --------------------------------------------------------
+ *
+ * A pure class swap. Every panel is server-rendered into the same response, so
+ * switching tabs makes NO network call and never re-renders a compliance
+ * verdict client-side -- what you see is what the server sent.
+ *
+ * Panels that can carry a FAIL / MANUAL / UNVERIFIED state are deliberately
+ * not tabbed at all; dashboard.py pins them above the strip. A tab is a
+ * collapsed panel by another name, and hiding a failing element behind one by
+ * default is the thing this UI must not do.
+ */
+function initTabs(group) {
+  const pairs = [];
+  group.querySelectorAll("[data-tab-target]").forEach(function (btn) {
+    const panel = document.getElementById(btn.getAttribute("data-tab-target"));
+    if (panel) pairs.push({btn: btn, panel: panel});
+  });
+  pairs.forEach(function (pair) {
+    pair.btn.addEventListener("click", function () {
+      pairs.forEach(function (other) {
+        const on = other === pair;
+        other.btn.classList.toggle("active", on);
+        other.btn.setAttribute("aria-selected", on ? "true" : "false");
+        other.panel.classList.toggle("active", on);
+      });
+    });
+  });
+}
+
 document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initChat);
+  document.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
 });

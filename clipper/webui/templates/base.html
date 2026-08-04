@@ -5,17 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} - Clipper Agent</title>
 <link rel="stylesheet" href="/ui/static/app.css">
+<!-- With scripting off the tab strip cannot work, so it is hidden and every
+     panel is shown stacked instead. Nothing becomes unreachable: all panels are
+     server-rendered into this response, tabs only choose which one is on top. -->
+<noscript><style>.tabs{display:none}.tab-panel{display:block}</style></noscript>
 </head>
 <body>
 <header class="topbar">
   <a class="brand" href="/ui/campaigns">Clipper Agent</a>
   <nav class="nav">${nav}</nav>
   <span class="boundary">Local tool. It never posts, submits, uploads or schedules anything.</span>
+  <span class="boundary chrome-review">Human review is always the final step.</span>
 </header>
 <div class="banners">${banners}</div>
-<main class="${main_class}">
+<div class="shell">
+  <aside class="rail" aria-label="Campaigns">${rail}</aside>
+  <main class="${main_class}">
 ${body}
-</main>
+  </main>
+</div>
 <footer class="footer">
   Human review is always the final step. Watch the clip, confirm the manual items
   yourself, then post it manually off this tool.

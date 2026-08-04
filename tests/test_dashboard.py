@@ -1173,6 +1173,266 @@ if client is not None:
         expect("undocumented" in _html,
                f"the {_name} admits 'energy' is undocumented rather than guessing")
 
+# ==========================================================================
+print("\n=== layout: rail + chat-primary workspace (Phase 3) ===")
+# ==========================================================================
+#
+# The redesign moved every panel on two pages. These assert the guards moved
+# WITH them rather than being left behind -- which is the specific way a
+# restructure of this size goes wrong.
+
+
+def chat_root(html_text):
+    """The chat panel's own subtree. No <aside> nests inside it."""
+    start = html_text.find('<aside class="sidebar')
+    if start == -1:
+        return ""
+    end = html_text.find("</aside>", start)
+    return html_text[start:end] if end != -1 else html_text[start:]
+
+
+def tabbed_region(html_text):
+    """Everything inside the tab panels -- i.e. everything a click can hide."""
+    start = html_text.find('<div class="tab-panels">')
+    return "" if start == -1 else html_text[start:]
+
+
+# string.Template substitutes inside an HTML comment exactly as it does inside
+# markup. A placeholder named in a template's own explanatory comment therefore
+# duplicates that whole panel into the comment, ahead of the real one -- which
+# put a second, unmaintained copy of live compliance markup on the page and was
+# invisible in a browser. Structural, so assert it structurally.
+for _tpl in sorted((Path(dashboard.__file__).parent / "webui" / "templates").glob("*.html")):
+    _text = _tpl.read_text(encoding="utf-8")
+    _in_comments = "".join(re.findall(r"<!--.*?-->", _text, flags=re.S))
+    _named = re.findall(r"\$\{[A-Za-z_]+\}", _in_comments)
+    expect(not _named,
+           f"{_tpl.name}: no ${{placeholder}} is named inside an HTML comment -- "
+           f"safe_substitute would duplicate that panel into the comment "
+           f"({_named})")
+
+
+if client is not None:
+    campaign_html = client.get(f"/ui/campaigns/{CAMPAIGN_ID}").text
+    clip_html = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01").text
+    compare_html = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/compare").text
+    list_html = client.get("/ui/campaigns").text
+    notready_html = client.get("/ui/campaigns/second-camp").text
+
+    # ---- risk #1: renderProvider() returns SILENTLY when #provider-banner is
+    # missing, and the stub-based JS test cannot see that. Nothing else in the
+    # suite asserts the element exists in real markup, so a redesign that
+    # hoisted the banner into shared chrome would switch provider-fallback
+    # reporting off with no failure anywhere.
+    for name, html_text in (("campaign workspace", campaign_html),
+                            ("clip workspace", clip_html),
+                            ("compare view", compare_html)):
+        root = chat_root(html_text)
+        expect(root != "", f"{name}: the chat panel is present")
+        expect('id="provider-banner"' in root,
+               f"{name}: #provider-banner is INSIDE the chat root, where "
+               f"renderProvider() looks for it -- outside it, provider fallback "
+               f"would stop being reported with no error anywhere")
+        for element_id in ["turns", "chat-form", "chat-message",
+                           "chat-reset-history", "chat-send"]:
+            expect(f'id="{element_id}"' in root,
+                   f"{name}: #{element_id} is inside the chat root, so initChat() "
+                   f"can wire it")
+        expect('data-campaign-id="' in root and 'class="sidebar' in root,
+               f"{name}: the chat root still carries app.js's bootstrap selector "
+               f"(.sidebar[data-campaign-id])")
+
+    # ---- the pinned/tabbed rule, asserted against served HTML ----------------
+    expect('id="compliance-panel"' in clip_html,
+           "clip workspace: the compliance panel is in the first response")
+    expect('id="compliance-panel"' not in tabbed_region(clip_html),
+           "clip workspace: the compliance panel is NOT inside a tab panel -- it "
+           "is pinned, so no click can hide a FAIL or a MANUAL")
+    expect('id="preview"' not in tabbed_region(clip_html),
+           "clip workspace: the preview is pinned too, not tabbed")
+    expect(dashboard.MANUAL_LEGEND not in tabbed_region(clip_html),
+           "clip workspace: the MANUAL legend is not inside anything a click can "
+           "hide")
+    expect('class="rollup"' in clip_html
+           and 'class="rollup"' not in tabbed_region(clip_html),
+           "clip workspace: the status pills sit outside the tabs, so they stay "
+           "on screen whichever tab is open")
+    expect('class="rollup"' in campaign_html
+           and 'class="rollup"' not in tabbed_region(campaign_html),
+           "campaign workspace: the rollup counts sit outside the tabs")
+    expect("2 clips" in campaign_html and "1 rendered" in campaign_html,
+           "campaign workspace: the rollup quotes the same counts as the list page")
+
+    # Clips is the DEFAULT tab: it is the one carrying per-clip compliance
+    # badges, so it must be visible without a click.
+    expect(campaign_html.count('class="tab-panel active"') == 1,
+           f"campaign workspace: exactly one tab panel starts active "
+           f"({campaign_html.count('class=\"tab-panel active\"')})")
+    expect(clip_html.count('class="tab-panel active"') == 1,
+           "clip workspace: exactly one tab panel starts active")
+    first_panel = campaign_html.split('class="tab-panel active"')[1].split("</section>")[0]
+    expect("candidate_01" in first_panel and "candidate_02" in first_panel,
+           "campaign workspace: the DEFAULT tab is the clips grid, so the clip "
+           "badges need no click to be seen")
+
+    # Every panel is server-rendered into the FIRST response -- tabs are a class
+    # swap, never a fetch. If a panel were lazily loaded, it would not be here.
+    for needle, why in [
+        ("REQUIRED brief elements", "the brief panel"),
+        ("Global Campaign Requirements", "the manual checklist"),
+        ("Accumulated edit state", "the edit-state panel"),
+        ("Your own review tracking", "the review-notes panel"),
+    ]:
+        source = campaign_html if "REQUIRED brief" in needle or "Global" in needle else clip_html
+        expect(needle in source, f"{why} is server-rendered into the first response")
+
+    # ---- every form action, on SERVED pages this time -----------------------
+    #
+    # The template scan above only sees forms written in a template file. The
+    # review-marks form is built in Python and interpolated in, so it is
+    # invisible to that scan -- and the redesign moved it into a tab. Assert the
+    # rendered pages, which covers both kinds.
+    for name, html_text in (("campaign workspace", campaign_html),
+                            ("clip workspace", clip_html),
+                            ("compare view", compare_html),
+                            ("campaign list", list_html),
+                            ("not-ready campaign", notready_html),
+                            ("intake form", client.get("/ui/campaigns/new").text)):
+        served_actions = re.findall(r'<form[^>]*\saction="([^"]*)"', html_text)
+        expect(all(a.startswith("/ui/") for a in served_actions),
+               f"{name}: every rendered form posts back to this tool only: "
+               f"{served_actions}")
+        expect(not re.findall(r"<form[^>]*\smethod=\"(?!post|get)", html_text,
+                              flags=re.I),
+               f"{name}: no form uses an exotic method")
+    marks_actions = re.findall(r'<form[^>]*\saction="([^"]*)"', clip_html)
+    expect(marks_actions == [f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/mark"],
+           f"clip workspace: the ONLY form is the local review-note form, still "
+           f"pointed at this tool ({marks_actions})")
+
+    # ---- the rail -----------------------------------------------------------
+    for name, html_text in (("campaign workspace", campaign_html),
+                            ("clip workspace", clip_html),
+                            ("compare view", compare_html),
+                            ("campaign list", list_html),
+                            ("intake form", client.get("/ui/campaigns/new").text)):
+        expect('class="rail"' in html_text, f"{name}: the campaign rail is present")
+        expect('href="/ui/campaigns/new"' in html_text,
+               f"{name}: 'New campaign' stays reachable from the rail")
+
+    rail_only = campaign_html.split('<aside class="rail"')[1].split("</aside>")[0]
+    expect(f'href="/ui/campaigns/{CAMPAIGN_ID}"' in rail_only,
+           "the rail lists campaigns as links")
+    expect("Acme launch" in rail_only, "the rail shows the campaign NAME")
+    expect("active" in rail_only, "the rail marks the campaign you are looking at")
+    for status_class in ["st-pass", "st-fail", "st-manual", "es-clean",
+                         "es-violations", "es-unverified"]:
+        expect(status_class not in rail_only,
+               f"the rail carries NO compliance styling ({status_class}) -- a "
+               f"rolled-up badge in permanent chrome is how MANUAL becomes a pass")
+    expect("no candidates yet" in rail_only,
+           "the rail flags a campaign with no candidates.json as a fact about "
+           "files, not as a compliance verdict")
+
+    # ---- a not-ready campaign gets the CLI step, not a composer that 409s ----
+    expect('id="chat-form"' not in notready_html,
+           "a campaign with no candidates shows NO chat composer -- /chat would "
+           "answer 409 campaign_not_runnable, so a box here could only fail")
+    expect("python clipper.py run" in notready_html,
+           "...it shows the command that actually comes next instead")
+    expect("not ready" in notready_html, "...and says the campaign is not ready")
+    expect("never posts, submits, uploads or schedules" in notready_html,
+           "...and still states the boundary")
+
+    # ---- increment 4 is deliberately NOT built -----------------------------
+    #
+    # Look for the navigation APIs themselves, NOT for the word "fragment".
+    # Banning the bare substring failed on two innocuous comments -- one in
+    # app.js about the `partial` body, one in dashboard.py about escaping HTML
+    # fragments -- i.e. it fired on prose that had nothing to do with
+    # navigation. The same trap as banning a word that the honest explanation
+    # has to use. If you loosen this, loosen it toward MORE precise APIs, not
+    # back to a substring.
+    for api in ["pushState", "replaceState", "popstate", "initShell",
+                "fragment=1", "history."]:
+        expect(api not in STATIC_JS,
+               f"no fragment-navigation code shipped: {api!r} is absent "
+               f"(increment 4 is out of scope)")
+    expect(re.search(r"fetch\([^)]*fragment", STATIC_JS) is None,
+           "no fetch anywhere asks for a page fragment")
+    expect(STATIC_JS.count("fetch(") == 2,
+           f"exactly the two pre-existing fetches remain -- the chat turn and the "
+           f"clip re-check ({STATIC_JS.count('fetch(')})")
+    r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}?fragment=1")
+    expect(r.status_code == 200 and "<html" in r.text.lower(),
+           "?fragment=1 is not a thing: the route still returns the whole page")
+
+    # Placeholder sweep, extended to the two views the original list did not
+    # cover. safe_substitute leaves unknown placeholders in place, and the shell
+    # gained a ${rail} region that every call site has to fill.
+    for url in [f"/ui/campaigns/{CAMPAIGN_ID}/compare",
+                f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_02",
+                "/ui/campaigns/second-camp",
+                "/ui/campaigns/does-not-exist"]:
+        leftover = re.findall(r"\$\{[A-Za-z_]+\}", client.get(url).text)
+        expect(not leftover, f"{url} has no unsubstituted placeholders: {leftover}")
+    expect('class="rail"' in client.get("/ui/campaigns/does-not-exist").text,
+           "even a 404 page renders the rail rather than an empty region")
+
+
+# ==========================================================================
+print("\n=== app.js: tabs swap classes, and the clip id comes from #preview ===")
+# ==========================================================================
+
+_tabs_src = STATIC_JS.split("function initTabs(")[1].split("\ndocument.addEventListener")[0]
+expect("fetch" not in _tabs_src,
+       "initTabs makes NO network call -- every panel is already in the document")
+expect("innerHTML" not in _tabs_src,
+       "initTabs never rebuilds markup, so it cannot re-render a verdict")
+
+if shutil.which("node") is None:
+    print("SKIP: node is not on PATH, so currentClipId could not be executed")
+else:
+    driver2 = """
+var out = {};
+var previewNode = {
+  getAttribute: function (name) {
+    return name === "data-clip-id" ? "candidate_07" : "";
+  }
+};
+document.querySelector = function (sel) {
+  return sel === "#preview[data-clip-id]" ? previewNode : null;
+};
+out.fromPreview = currentClipId({dataset: {campaignId: "a", clipId: "candidate_01"}});
+document.querySelector = function () { return null; };
+out.fromRoot = currentClipId({dataset: {campaignId: "a", clipId: "candidate_01"}});
+out.empty = currentClipId({dataset: {campaignId: "a", clipId: ""}});
+out.noDataset = currentClipId({});
+console.log(JSON.stringify(out));
+"""
+    harness2 = tmp / "js_harness_clipid.js"
+    harness2.write_text(
+        stub + (Path(dashboard.__file__).parent / "webui" / "static" / "app.js").read_text(
+            encoding="utf-8"
+        ) + driver2,
+        encoding="utf-8",
+    )
+    proc2 = subprocess.run(["node", str(harness2)], capture_output=True, text=True)
+    if proc2.returncode != 0:
+        expect(False, f"currentClipId harness ran: {proc2.stderr.strip()[:400]}")
+    else:
+        js2 = json.loads(proc2.stdout)
+        expect(js2["fromPreview"] == "candidate_07",
+               f"JS: the clip re-checked is the one ON SCREEN (#preview), not the "
+               f"one the chat element was built with ({js2['fromPreview']})")
+        expect(js2["fromRoot"] == "candidate_01",
+               "JS: with no #preview it falls back to the chat element's own "
+               "data-clip-id, so the old single-clip behaviour is unchanged")
+        expect(js2["empty"] == "" and js2["noDataset"] == "",
+               "JS: no clip on screen and none on the element means no refresh, "
+               "not a crash")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")
