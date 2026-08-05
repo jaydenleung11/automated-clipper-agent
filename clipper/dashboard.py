@@ -212,7 +212,16 @@ def page(
         rail=rail,
         main_class="main wide" if wide else "main",
     )
-    return HTMLResponse(html_text, status_code=status)
+    # This tool has changed its own JS/HTML repeatedly across a single dev
+    # session, and a browser that heuristically caches a page or (worse) an
+    # old app.js against fresh markup produces exactly the failure mode that
+    # is hardest to diagnose: links render correctly but clicks do nothing,
+    # because the JS handling them is stale. A single-user local tool has
+    # nothing to gain from caching and everything to lose from staleness bugs
+    # that look like broken functionality.
+    return HTMLResponse(
+        html_text, status_code=status, headers={"Cache-Control": "no-store"}
+    )
 
 
 def error_page(status: int, heading: str, detail: str, *, hint: str = "") -> HTMLResponse:
@@ -1297,7 +1306,14 @@ def static_file(name: str) -> Response:
     if path.parent != _STATIC.resolve() or not path.is_file():
         return Response(status_code=404)
     return FileResponse(
-        path, media_type=_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+        path,
+        media_type=_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+        # No-store, same reasoning as page() above: app.js in particular has
+        # changed shape (most recently gaining the fragment-navigation click
+        # handling) many times across one dev session, and a stale cached copy
+        # running against current server-rendered HTML is a real, previously
+        # unguarded failure mode -- not a hypothetical one.
+        headers={"Cache-Control": "no-store"},
     )
 
 

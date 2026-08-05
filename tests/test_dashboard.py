@@ -1984,6 +1984,31 @@ expect("Cascadia Mono" in CSS, "the mono display face is unchanged")
 expect("MANUAL is never styled as success" in CSS,
        "the stylesheet still documents why MANUAL is not green")
 
+print("\n=== no browser caching of HTML or static assets ===")
+# REGRESSION. A real user hit this: app.js had changed shape repeatedly across
+# one dev session (most recently gaining the whole fragment-navigation click
+# handler), neither page() nor the static file route set any Cache-Control
+# header, and a browser that heuristically cached an earlier app.js against
+# freshly server-rendered HTML produced the single hardest failure mode to
+# diagnose -- links render with a correct href, but clicking does nothing,
+# because the JS actually handling the click is stale. Reported as "campaign
+# links do nothing and I don't see chat anywhere", which is exactly what a
+# pre-fragment-navigation app.js run against the current markup looks like.
+if client is not None:
+    for _path in ("/ui/campaigns", f"/ui/campaigns/{CAMPAIGN_ID}",
+                  f"/ui/campaigns/{CAMPAIGN_ID}/compare", "/ui/campaigns/new"):
+        _r = client.get(_path)
+        expect(_r.headers.get("cache-control") == "no-store",
+               f"{_path} is served no-store ({_r.headers.get('cache-control')!r})")
+    for _asset in ("app.js", "app.css"):
+        _r = client.get(f"/ui/static/{_asset}")
+        expect(_r.headers.get("cache-control") == "no-store",
+               f"/ui/static/{_asset} is served no-store, so a changed script "
+               f"cannot run stale against fresh HTML ({_r.headers.get('cache-control')!r})")
+    _err = client.get("/ui/campaigns/does-not-exist")
+    expect(_err.headers.get("cache-control") == "no-store",
+           "even an error page is no-store -- it goes through the same page() wrapper")
+
 
 print("\n" + "=" * 60)
 if fails:
