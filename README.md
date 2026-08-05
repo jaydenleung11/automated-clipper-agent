@@ -325,6 +325,7 @@ python tests/test_render.py
 python tests/test_tools.py
 python tests/test_llm_client.py     # provider chain, tool dispatch, the chat contract
 python tests/test_dashboard.py      # the UI's honesty properties; needs `node` on PATH
+python tests/test_source_captions.py  # burned-caption detection on the source
 ```
 
 Standalone scripts with a hand-rolled `expect()`, asserting via exit code —

@@ -38,6 +38,7 @@ from .polish import (
 from .report import read_candidates_json, write_candidates_json, write_run_report
 from .requirements_config import load_global_requirements
 from .signals import analyze_source
+from .source_captions import detect_burned_captions
 from .signals_cache import save_signals
 from .style import build_style_profile
 
@@ -177,6 +178,18 @@ def _analyze_all(
         info(f"    signals: {available}")
         for note in signals.notes:
             info(f"    note: {note}")
+
+        # Advisory: published short-form usually already has subtitles burned
+        # in, and we are about to burn our own on top. Warn before the render,
+        # never block it -- a brief may REQUIRE on-screen text, and we cannot
+        # reuse someone else's pixels. Any failure here is swallowed: this must
+        # not be able to end a run.
+        try:
+            band = detect_burned_captions(source)
+            if band.warning():
+                warn(f"    {band.warning()}")
+        except Exception as exc:  # noqa: BLE001
+            info(f"    note: burned-caption check skipped ({exc})")
 
     return signal_sets, media_infos, failures
 

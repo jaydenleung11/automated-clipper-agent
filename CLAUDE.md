@@ -28,6 +28,15 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `clipper/dashboard.py` — the `/ui` router: campaign list, workspace, compare view
 - `clipper/webui/` — `templates/` (`string.Template`, not Jinja) + `static/`
 - `clipper/polish.py` — the Higgsfield manifest hand-off (built, parked on credits)
+- `clipper/source_captions.py` — warns when the SOURCE already has burned-in
+  subtitles and we are about to burn our own on top. Advisory by construction:
+  `CaptionBand` has no blocking flag, because a brief may legitimately REQUIRE
+  on-screen text and we cannot reuse someone else's pixels. The discriminator is
+  temporal PERSISTENCE of edge-dense rows, not edge density — scene detail is
+  busy too, but it moves. Pure core (`find_caption_band`, on a frames x rows
+  array) plus a decoding wrapper, so the logic tests without ffmpeg or media.
+  False positives are acceptable here and the thresholds lean that way on
+  purpose; a missed double-burn costs more than a spurious warning
 - `tests/` — standalone executable test scripts (NOT pytest; see Known gaps)
 - `config/` — `global_requirements.yaml`, `higgsfield.yaml`
 - `docs/higgsfield-protocol.md` — MCP hand-off design
@@ -360,6 +369,28 @@ for them as a request to revisit the reasoning first — not as a to-do.
 - The web dashboard and chat UI ARE built (`clipper/dashboard.py` +
   `clipper/webui/`, mounted under `/ui`).
 
+- **Two clips of real downloaded footage have now been through the whole flow**
+  (`recorded_clips/`, gitignored). Intake, URL refusal, brief parsing, folder
+  creation, render, compliance and the dashboard all behaved. Both were 360x640
+  Shorts, which is where the two gaps below come from.
+- **ASR errors reach the burned pixels, including brand names — NOT protected,
+  standing gap.** faster-whisper transcribed "Callaway" as "Holloway" and burned
+  it into the frame directly beneath a correctly-spelled required on-screen text
+  "CALLAWAY EDGE". Also "free wood" for "three wood". For a compliance tool this
+  is worse than an ordinary transcription slip: brand names are exactly what
+  campaigns mandate, and the suggested post caption is drawn from the same
+  transcript. Nothing currently cross-checks the transcript against the brief's
+  own required text, hashtags or mentions — an obvious future guard, since the
+  brief already names the strings that matter. Not started on purpose.
+- **The sharpness gate may be measuring captions, not footage — UNTESTED
+  hypothesis, standing gap.** A 360x640 source upscaled 3x to 1080x1920 scored
+  391.9 median Laplacian variance against a threshold of 60. Burned-in text has
+  hard high-contrast edges that inflate variance, so the gate may be reporting
+  on the subtitles rather than the picture, and would then never flag a soft
+  upscale. Verify before trusting `check_blur` on low-resolution sources.
+  Nothing has been changed on the strength of this — it is a suspicion, not a
+  finding.
+
 ### Blocked on the user, not on the tool
 
 Neither of these is waiting on engineering work — don't start them speculatively.
@@ -431,6 +462,24 @@ Neither of these is waiting on engineering work — don't start them speculative
   `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
+- **A fix is not verified until it is checked at the entry point the PRODUCT
+  uses, not the function you happened to touch first.** Learned the hard way on
+  the rank bug below: `generate_candidates` was fixed and had a passing
+  regression test, while the CLI actually goes through `generate_for_brief`,
+  which re-assigns rank after merging sources and carried its own copy of the
+  same bug. The test went green and the product stayed broken. It was only
+  caught by re-running the real campaign and noticing the output had not
+  changed. Both are covered now and mutation-tested.
+- **`rank` meant "position in the source", not "best".** `rank` drives
+  `Candidate.slug()` and therefore `candidate_NN.mp4`, so rank 1 is what a user
+  reads as the pick — first line of CLI output, first file in the folder, top of
+  `candidates.md`. Both copies sorted for presentation and *then* numbered 1..N;
+  `generate_candidates` even carried a comment claiming the opposite. It hid
+  because score order and timeline order usually agree — a source whose best
+  moment comes early looks identical either way. On a real 47s clip they
+  diverged and `candidate_01.mp4` was the weaker of two, while the dashboard's
+  compare view (which sorts by score) showed the other first: the CLI and the UI
+  disagreed about which clip to post. Number first, then sort for presentation.
 - `_ass_escape` was double-escaping the `\N` line break `wrap_caption` inserts,
   producing a stray visible `\` — only appears once a caption is long enough to
   wrap. Fixed, covered by a test. If caption rendering bugs resurface, check escaping
