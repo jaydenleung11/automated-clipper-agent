@@ -440,9 +440,21 @@ def generate_candidates(
         )
 
     # Present in timeline order but keep score-based rank numbering.
-    accepted.sort(key=lambda c: c.segment.start)
+    #
+    # Order matters here and used to be wrong: numbering ran AFTER the timeline
+    # sort, so `rank` — and therefore `candidate_NN` and the clip filename —
+    # encoded position in the source, not quality, contradicting the line above.
+    # It went unnoticed because the two orders often coincide: a source whose
+    # best moment happens to come first looks identical either way. On a real
+    # 47s clip they diverged, and candidate_01.mp4 was the WEAKER of two while
+    # the dashboard's compare view (which sorts by score) put the other first.
+    # The CLI and the UI disagreed about which clip was the pick.
+    #
+    # `accepted` is still in score-descending order at this point, so number it
+    # first, then re-sort for presentation.
     for i, cand in enumerate(accepted, start=1):
         cand.rank = i
+    accepted.sort(key=lambda c: c.segment.start)
 
     return accepted, notes
 
@@ -469,8 +481,14 @@ def generate_for_brief(
 
     pool.sort(key=lambda c: c.score, reverse=True)
     selected = pool[: brief.candidate_count]
-    selected.sort(key=lambda c: (str(c.source), c.segment.start))
+    # Number by SCORE, then re-sort for presentation -- same ordering trap as in
+    # generate_candidates, and this is the copy that actually reaches the CLI.
+    # `rank` drives slug() and therefore candidate_NN.mp4, so numbering after the
+    # (source, start) sort made the filename encode position in the footage
+    # rather than quality: on a real 47s clip, candidate_01.mp4 was the weaker of
+    # two while the dashboard's compare view put the other first.
     for i, cand in enumerate(selected, start=1):
         cand.rank = i
+    selected.sort(key=lambda c: (str(c.source), c.segment.start))
 
     return selected, notes

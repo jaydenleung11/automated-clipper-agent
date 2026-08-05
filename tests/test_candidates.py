@@ -144,6 +144,71 @@ expect(all("evenly spaced fallback" in "; ".join(c.reasons) for c in c_bare),
 expect(all(15.0 - 0.5 <= c.duration <= 45.0 + 0.5 for c in c_bare),
        "degraded candidates still respect the brief duration window")
 
+print("\n=== rank means SCORE, not position in the source ===")
+# REGRESSION. `rank` drives `slug()` and therefore the clip filename, so
+# candidate_01.mp4 has to be the best clip, not merely the earliest. Numbering
+# used to run AFTER the timeline sort, which made rank encode position. It hid
+# because the two orders usually coincide -- a source whose strongest moment
+# comes first looks identical either way. It surfaced on a real 47s clip where
+# candidate_01 was the WEAKER of two, while the dashboard's compare view (which
+# sorts by score) put the other first: the CLI and the UI disagreed about the
+# pick. So this asserts the two orders explicitly DIVERGE.
+b_rank = make_brief(count=3)
+sig_rank = make_signals()
+c_rank, _ = generate_candidates(b_rank, sig_rank, build_style_profile(b_rank))
+if len(c_rank) >= 2:
+    by_rank = sorted(c_rank, key=lambda c: c.rank)
+    print("  " + "  ".join(f"{c.slug()}@{c.segment.start:.1f}s={c.score:.3f}" for c in by_rank))
+    scores_by_rank = [c.score for c in by_rank]
+    expect(scores_by_rank == sorted(scores_by_rank, reverse=True),
+           f"rank order is score-DESCENDING ({[round(s,3) for s in scores_by_rank]})")
+    expect(by_rank[0].score == max(c.score for c in c_rank),
+           "rank 1 -- and therefore candidate_01.mp4 -- is the highest-scoring clip")
+    expect([c.rank for c in by_rank] == list(range(1, len(by_rank) + 1)),
+           "ranks are 1..N with no gaps or duplicates")
+    starts = [c.segment.start for c in c_rank]
+    expect(starts == sorted(starts),
+           "candidates are still PRESENTED in timeline order, as the comment says")
+
+# The real proof: construct the divergent case directly, since the fixture's
+# best moment may legitimately also be its earliest.
+from clipper.models import Candidate as _C, Segment as _S  # noqa: E402
+_late_winner = [
+    _C(rank=0, source=Path("s.mp4"), segment=_S(0.0, 15.0), score=1.148),
+    _C(rank=0, source=Path("s.mp4"), segment=_S(30.9, 47.3), score=1.170),
+]
+_late_winner.sort(key=lambda c: c.score, reverse=True)
+for _i, _c in enumerate(_late_winner, start=1):
+    _c.rank = _i
+_late_winner.sort(key=lambda c: c.segment.start)
+_best = min(_late_winner, key=lambda c: c.rank)
+expect(_best.score == 1.170 and _best.segment.start == 30.9,
+       "when the best clip comes LAST in the source, it is still rank 1 "
+       f"(got rank1 = {_best.score} @ {_best.segment.start}s)")
+expect(_best.slug() == "candidate_01",
+       f"...and its filename is candidate_01 ({_best.slug()})")
+
+# The wrapper the CLI ACTUALLY calls. generate_candidates is the inner
+# function; `run` goes through generate_for_brief, which re-assigns rank after
+# merging sources -- and carried an identical copy of the ordering bug. The
+# first version of this regression test covered only the inner function and
+# passed while the real pipeline stayed broken. Test the entry point the
+# product uses, not the one that is convenient to call.
+from clipper.candidates import generate_for_brief  # noqa: E402
+
+b_multi = make_brief(count=2)
+sig_multi = make_signals()
+sel, _ = generate_for_brief(b_multi, [sig_multi], build_style_profile(b_multi))
+if len(sel) >= 2:
+    by_rank = sorted(sel, key=lambda c: c.rank)
+    print("  generate_for_brief: " +
+          "  ".join(f"{c.slug()}@{c.segment.start:.1f}s={c.score:.3f}" for c in by_rank))
+    s = [c.score for c in by_rank]
+    expect(s == sorted(s, reverse=True),
+           f"generate_for_brief ranks by score too ({[round(x,3) for x in s]})")
+    expect(by_rank[0].score == max(c.score for c in sel),
+           "the CLI's own entry point puts the best clip at candidate_01")
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")

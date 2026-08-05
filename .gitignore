@@ -23,3 +23,6 @@ node_modules/
 # repo and licence. Re-clone with the commands in DESIGN-NOTES.md rather than
 # vendoring them into this history.
 .claude/skills/
+
+# Source footage you dropped in for testing. Your media, often large.
+recorded_clips/
