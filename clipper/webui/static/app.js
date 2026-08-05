@@ -343,6 +343,80 @@ function refreshClip(root, clipsChanged) {
     .catch(function () { /* the server-rendered verdict above stays authoritative */ });
 }
 
+/* --- activity replay: narrate the commands a turn already ran ------------
+ *
+ * The backend is still one blocking request per turn (streaming was
+ * deliberately deferred -- see CLAUDE.md / DESIGN-NOTES.md). By the time this
+ * runs, the full response -- reply, tool_calls, compliance -- already exists.
+ * This plays back the tool_calls[] that already happened, over a short,
+ * capped window, before the real content appears. It is a REPLAY of data the
+ * response already carries, not a live trace of work still in progress, and
+ * it never claims otherwise.
+ *
+ * Two rules this must never break:
+ *   - No reasoning/"thinking" content. Most tiers in the fallback chain do
+ *     not return any (the active primary, Groq's llama-3.3, is not a
+ *     reasoning model) -- showing an empty or invented thinking box would be
+ *     exactly the kind of overclaim the compliance panel exists to refuse to
+ *     make about something else. This narrates real tool_calls[] only: which
+ *     tool, on which clip, nothing else.
+ *   - The activity log is plain-text process narration and NOTHING else. It
+ *     never renders a status pill, a PASS/FAIL/MANUAL verdict, or any of
+ *     call.message / call.error / a compliance entry's own text. renderTurnBody
+ *     remains the ONLY place a verdict is drawn, unchanged, called exactly
+ *     once, instantly, immediately after this. Two renderers for the same
+ *     verdict is how MANUAL eventually gets drawn as a pass in one of them.
+ */
+function reducedMotion() {
+  return !!(window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+function activitySteps(body) {
+  const steps = [];
+  (body.tool_calls || []).forEach(function (call) {
+    steps.push("Running " + call.name +
+      (call.clip_id ? " (" + call.clip_id + ")" : "") + "...");
+    // check_requirement_compliance runs in Python after every mutating call
+    // rather than as a model-issued tool call, so it has no entry of its own
+    // in tool_calls[] -- `mutating` is what says a compliance check really
+    // ran here. See llm_client.py ChatEngine._compliance_entry / _execute_tool_call.
+    if (call.mutating) steps.push("Checking compliance...");
+  });
+  return steps;
+}
+
+function playActivity(box, turns, body) {
+  const labels = activitySteps(body);
+  if (!labels.length || reducedMotion()) return Promise.resolve();
+
+  const log = el("div", "activity");
+  box.appendChild(log);
+  turns.scrollTop = turns.scrollHeight;
+
+  // Total elapsed time is capped regardless of step count, so a turn that
+  // touched many clips plays each step faster rather than taking
+  // proportionally longer -- narrating more work should not cost a repeat
+  // user proportionally more of their time.
+  const MAX_TOTAL_MS = 1800;
+  const stepMs = Math.max(120, Math.min(380, MAX_TOTAL_MS / labels.length));
+
+  return new Promise(function (resolve) {
+    let i = 0;
+    function next() {
+      if (i >= labels.length) { log.remove(); resolve(); return; }
+      const line = el("div", "activity-line", labels[i++]);
+      log.appendChild(line);
+      turns.scrollTop = turns.scrollHeight;
+      setTimeout(function () {
+        line.classList.add("done");
+        setTimeout(next, stepMs * 0.35);
+      }, stepMs * 0.65);
+    }
+    next();
+  });
+}
+
 function renderError(root, turns, status, body) {
   const box = el("div", "turn");
   const err = (body && body.error) || {};
@@ -413,14 +487,19 @@ function initChat(root) {
       }
       if (out.ok) {
         const box = el("div", "turn");
-        renderTurnBody(box, out.body);
         turns.appendChild(box);
-        turns.scrollTop = turns.scrollHeight;
-        renderProvider(root, out.body);
-        refreshClip(root, out.body.clips_changed || []);
-      } else {
-        renderError(root, turns, out.status, out.body);
+        // The activity narration is purely presentational and happens AFTER
+        // the full response is already in hand -- see playActivity's own
+        // comment. renderTurnBody, which draws every real verdict, is
+        // unchanged and still called exactly once, instantly, right after.
+        return playActivity(box, turns, out.body).then(function () {
+          renderTurnBody(box, out.body);
+          turns.scrollTop = turns.scrollHeight;
+          renderProvider(root, out.body);
+          refreshClip(root, out.body.clips_changed || []);
+        });
       }
+      renderError(root, turns, out.status, out.body);
     }).catch(function (exc) {
       renderError(root, turns, 0, {error: {message: String(exc)}});
     }).then(function () {

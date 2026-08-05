@@ -536,6 +536,21 @@ video { width: 100%; border: var(--rule); background: var(--ink); display: block
 .campaign-card:hover, .clip-card:hover { box-shadow: 5px 5px 0 var(--ink); }
 .brand { transition: opacity var(--speed) var(--ease); }
 
+/* Activity narration: which commands a turn already ran, replayed briefly
+   before the real content appears. Plain-text process log only -- no verdict,
+   no pill, no colour on the pass/fail axis. Explicitly OUTSIDE the freeze
+   list below: this is not compliance content, so ordinary motion is fine on
+   it, same as a button or a tab. */
+.activity { margin: 6px 0; font-family: var(--mono); font-size: 11px; }
+.activity-line {
+  color: var(--muted);
+  padding: 2px 0;
+  transition: color var(--speed) var(--ease);
+}
+.activity-line::before { content: "\2192  "; }
+.activity-line.done { color: var(--ink); }
+.activity-line.done::before { content: "\2713  "; }
+
 /* The freeze. Every element that can express or contain a PASS / FAIL /
    MANUAL / UNVERIFIED state, and everything inside it. */
 .pill, .verdict, .verdict *, .report, .report *, .report-table, .report-table *,

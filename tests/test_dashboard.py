@@ -2115,6 +2115,163 @@ if client is not None:
            "even an error page is no-store -- it goes through the same page() wrapper")
 
 
+print("\n=== activity narration: replay tool_calls[] before the real content ===")
+# The backend stays single-request/non-streaming (CLAUDE.md / DESIGN-NOTES.md).
+# This replays tool_calls[] that already happened, purely as text narration,
+# for a short capped window before renderTurnBody -- the one and only place a
+# verdict is drawn -- runs, unchanged, instantly. Own isolated harness: this
+# needs fake timers and a window.matchMedia stub that neither existing node
+# harness in this file has any reason to carry.
+_activity_stub = """
+function makeNode(tag) {
+  return {
+    tagName: tag, className: "", textContent: "", children: [], _classes: [],
+    classList: { add: function (c) { this._parent._classes.push(c); } },
+    appendChild: function (c) { this.children.push(c); return c; },
+    remove: function () { this._removed = true; },
+    querySelector: function () { return null; }
+  };
+}
+// classList needs to reach back to the node that owns it.
+var _origMakeNode = makeNode;
+makeNode = function (tag) {
+  var n = _origMakeNode(tag);
+  n.classList.add = function (c) { n._classes.push(c); };
+  return n;
+};
+function makeScrollable() {
+  var n = makeNode("div");
+  n._scrollWrites = 0;
+  Object.defineProperty(n, "scrollTop", {
+    get: function () { return 0; },
+    set: function () { n._scrollWrites++; }
+  });
+  n.scrollHeight = 1;
+  return n;
+}
+var window = { matchMedia: function () { return { matches: false }; } };
+var document = {
+  createElement: makeNode, addEventListener: function () {},
+  querySelector: function () { return null; },
+  querySelectorAll: function () { return []; }
+};
+"""
+_activity_driver = """
+var out = {};
+
+out.steps = activitySteps({tool_calls: [
+  {name: "list_alternate_moments", clip_id: "", mutating: false},
+  {name: "recut", clip_id: "candidate_01", mutating: true},
+  {name: "update_captions", clip_id: "candidate_02", mutating: true}
+]});
+out.noToolCalls = activitySteps({tool_calls: []});
+out.missingToolCalls = activitySteps({});
+
+window.matchMedia = function () { return {matches: true}; };
+out.reducedTrue = reducedMotion();
+window.matchMedia = function () { return {matches: false}; };
+out.reducedFalse = reducedMotion();
+
+// The activity text must never carry a tool's own message/error -- it
+// narrates that a step happened, never anything about its outcome.
+var DISTINCTIVE = "ZZZ_TOOL_MESSAGE_MUST_NOT_LEAK_ZZZ";
+var leakCheck = activitySteps({tool_calls: [
+  {name: "recut", clip_id: "candidate_01", mutating: true,
+   message: DISTINCTIVE, error: DISTINCTIVE}
+]});
+out.noLeak = leakCheck.join(" | ").indexOf(DISTINCTIVE) === -1;
+
+(async function () {
+  // Fake timers: invoke immediately rather than actually waiting out the
+  // animation, so this test costs milliseconds, not seconds.
+  var realSetTimeout = setTimeout;
+  global.setTimeout = function (fn) { fn(); };
+
+  var box1 = makeNode("div");
+  var turns1 = makeScrollable();
+  await playActivity(box1, turns1, {tool_calls: []});
+  out.emptyAppendsNothing = box1.children.length === 0;
+
+  window.matchMedia = function () { return {matches: true}; };
+  var box2 = makeNode("div");
+  var turns2 = makeScrollable();
+  await playActivity(box2, turns2,
+    {tool_calls: [{name: "recut", clip_id: "candidate_01", mutating: true}]});
+  out.reducedSkipsEvenWithRealWork = box2.children.length === 0;
+  window.matchMedia = function () { return {matches: false}; };
+
+  var box3 = makeNode("div");
+  var turns3 = makeScrollable();
+  await playActivity(box3, turns3,
+    {tool_calls: [{name: "recut", clip_id: "candidate_01", mutating: true}]});
+  var log3 = box3.children[0];
+  out.logWasRemoved = !!(log3 && log3._removed);
+  out.lineTexts = log3 ? log3.children.map(function (l) { return l.textContent; }) : [];
+  out.lineClasses = log3 ? log3.children.map(function (l) { return l._classes; }) : [];
+  out.scrolledDuring = turns3._scrollWrites > 0;
+
+  global.setTimeout = realSetTimeout;
+  console.log(JSON.stringify(out));
+})();
+"""
+_activity_harness = tmp / "activity_harness.js"
+_activity_harness.write_text(
+    _activity_stub + STATIC_JS + _activity_driver, encoding="utf-8"
+)
+_aproc = subprocess.run(["node", str(_activity_harness)], capture_output=True, text=True)
+if _aproc.returncode != 0:
+    expect(False, f"activity-narration harness ran: {_aproc.stderr.strip()[:400]}")
+else:
+    _aj = json.loads(_aproc.stdout)
+
+    expect(_aj["steps"] == [
+        "Running list_alternate_moments...",
+        "Running recut (candidate_01)...",
+        "Checking compliance...",
+        "Running update_captions (candidate_02)...",
+        "Checking compliance...",
+    ], f"a read-only call gets one line, a mutating call gets two "
+       f"(itself, then a compliance-check line) ({_aj['steps']})")
+    expect(_aj["noToolCalls"] == [], "a turn with no tool_calls has nothing to narrate")
+    expect(_aj["missingToolCalls"] == [],
+           "a body entirely missing tool_calls[] degrades to nothing, not a crash")
+
+    expect(_aj["reducedTrue"] is True, "reducedMotion() reflects prefers-reduced-motion: reduce")
+    expect(_aj["reducedFalse"] is False, "...and the opposite when it is not set")
+
+    expect(_aj["noLeak"],
+           "a tool's own message/error text never leaks into the activity narration -- "
+           "it says a step happened, never its outcome")
+
+    expect(_aj["emptyAppendsNothing"],
+           "a turn that used no tools appends no activity element at all -- "
+           "no fake 'thinking' for a turn that did not think")
+    expect(_aj["reducedSkipsEvenWithRealWork"],
+           "reduced motion skips the narration even when there IS real tool "
+           "activity to show -- accessibility wins over the effect")
+    expect(_aj["logWasRemoved"],
+           "the activity log removes itself once playback finishes -- it must not "
+           "still be sitting in the DOM when the real content renders right after")
+    expect(_aj["lineTexts"] == ["Running recut (candidate_01)...", "Checking compliance..."],
+           f"one mutating call narrates itself, then the compliance check that "
+           f"followed it in Python ({_aj['lineTexts']})")
+    expect(all("done" in classes for classes in _aj["lineClasses"]),
+           "every line reaches its own completed state before the log is removed")
+    expect(_aj["scrolledDuring"],
+           "the turn list is kept scrolled to the bottom while the narration plays, "
+           "same as every other turn append in this UI")
+
+# The freeze list -- selectors that can express a verdict and must never
+# animate -- must not have grown to include the activity narration. It is
+# plain-text process log, not compliance content, so ordinary motion on it is
+# fine; this asserts the two stay distinguishable rather than merging.
+_freeze_block = CSS[CSS.index("/* The freeze."):]
+expect(".activity" not in _freeze_block.split("}")[0] and
+       ".activity-line" not in _freeze_block.split("}")[0],
+       "activity narration is not, and must never become, part of the "
+       "compliance freeze list -- it carries no verdict to protect")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")
