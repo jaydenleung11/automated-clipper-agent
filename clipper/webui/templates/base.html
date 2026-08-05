@@ -7,8 +7,15 @@
 <link rel="stylesheet" href="/ui/static/app.css">
 <!-- With scripting off the tab strip cannot work, so it is hidden and every
      panel is shown stacked instead. Nothing becomes unreachable: all panels are
-     server-rendered into this response, tabs only choose which one is on top. -->
-<noscript><style>.tabs{display:none}.tab-panel{display:block}</style></noscript>
+     server-rendered into this response, tabs only choose which one is on top.
+     Same reasoning for the chat panel's "+ -> Add files" menu: with no JS to
+     toggle it open, the "+" button is hidden and both the menu panel and the
+     add-files panel are forced visible, so it collapses to a plain,
+     always-reachable form instead of becoming dead chrome. -->
+<noscript><style>
+.tabs{display:none}.tab-panel{display:block}
+.add-toggle{display:none}.add-menu-panel{display:block}.add-files-panel{display:block}
+</style></noscript>
 </head>
 <body>
 <header class="topbar">

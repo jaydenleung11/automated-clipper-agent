@@ -396,6 +396,46 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
 .disclaimer, .rollup-note { font-family: var(--mono); font-size: 11px;
   letter-spacing: 0.03em; color: var(--muted); }
 
+/* ---- add-to-campaign menu ----------------------------------------------
+ *
+ * A "+" button opening a one-item menu ("Add files"), which reveals a plain
+ * textarea + submit form. This adds REAL source footage to the campaign
+ * folder -- copied onto disk exactly like intake -- never a reference
+ * attached to one chat turn.
+ *
+ * `.add-menu` is a direct child of `.chat-panel`, so per the gutter rule
+ * above it sets ONLY vertical spacing; the horizontal inset still comes from
+ * `.workspace .chat-panel > *`. Everything nested inside it is free to carry
+ * its own horizontal padding, the same as a `.card` would.
+ *
+ * Progressive disclosure only, never a requirement: the <noscript> override
+ * in base.html (the same technique already used for the tab strip) forces
+ * the menu and the add-files panel open when there is no JS to toggle them,
+ * so the feature is the same plain form either way -- just not collapsed.
+ */
+.workspace .chat-panel > .add-menu { margin-top: 10px; margin-bottom: 2px; }
+.add-toggle {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0;
+}
+.icon-plus { width: 14px; height: 14px; }
+.add-menu-panel { display: none; border: var(--rule); background: var(--paper); }
+.add-menu-panel.open { display: block; }
+.add-menu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  background: var(--paper); color: var(--ink); border: 0;
+  padding: 10px 12px; font-size: 11px; letter-spacing: 0.08em;
+  text-transform: uppercase; justify-content: flex-start;
+}
+.add-menu-item:hover { background: var(--acid); color: var(--ink); }
+.icon-paperclip { width: 15px; height: 15px; flex: 0 0 auto; }
+.add-files-panel { display: none; border-top: var(--hair); padding: 12px; }
+.add-files-panel.open { display: block; }
+.add-files-form label { display: block; font-family: var(--mono); font-size: 11px;
+  letter-spacing: 0.07em; text-transform: uppercase; margin: 10px 0 4px; }
+.add-files-form textarea { min-height: 64px; }
+.add-files-form button { margin-top: 10px; }
+
 /* The composer. Textarea on its own row, then the history checkbox and Send
    sharing the row beneath it. */
 .chat-form { border-top: var(--rule); padding-top: 16px; padding-bottom: 18px;

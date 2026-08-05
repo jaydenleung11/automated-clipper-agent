@@ -618,6 +618,96 @@ if client is not None:
            "a campaign with no candidates.json reads as 'not ready', not as clean")
     expect("python clipper.py run" in r.text, "it tells you the exact command to render candidates")
 
+    # ---- add real source footage to an EXISTING campaign (not intake) -----
+    #
+    # The plus-button "Add files" endpoint. It must add REAL new source
+    # footage to a campaign that already exists, via a TARGETED line edit to
+    # brief.md rather than a regenerate -- so a hand-edit made to the file
+    # after intake (the checklist ticked, a style note filled in by hand) must
+    # survive byte-for-byte.
+    custom_marker = "CUSTOM HAND-EDITED STYLE NOTE: pineapple-forty-two"
+    add_brief_path = made / "brief.md"
+    before_edit = add_brief_path.read_text(encoding="utf-8")
+    expect("## Style reference" in before_edit, "second-camp's brief has a Style reference section")
+    hand_edited = before_edit.replace(
+        "## Style reference\n", f"## Style reference\n{custom_marker}\n", 1
+    )
+    expect(hand_edited != before_edit, "the hand-edit actually changed the file on disk")
+    add_brief_path.write_text(hand_edited, encoding="utf-8")
+
+    second_src = tmp / "second_new_clip.mp4"
+    second_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"z" * 300)
+
+    r = client.post(
+        "/ui/campaigns/second-camp/sources",
+        data={"source_files": str(second_src)},
+        follow_redirects=False,
+    )
+    expect(r.status_code == 303, f"adding a valid local source redirects ({r.status_code})")
+    add_location = r.headers.get("location", "")
+    expect(add_location.startswith("/ui/campaigns/second-camp"),
+           f"the redirect target is the campaign workspace ({add_location})")
+    expect((made / "second_new_clip.mp4").is_file(),
+           "the new file was actually copied into the campaign folder")
+
+    after_edit = add_brief_path.read_text(encoding="utf-8")
+    expect(custom_marker in after_edit,
+           "hand-edited content elsewhere in brief.md survives byte-for-byte")
+    expect("outside.mp4" in after_edit and "second_new_clip.mp4" in after_edit,
+           "brief.md's source line now lists BOTH the original and the new file")
+    before_lines, after_lines = hand_edited.splitlines(), after_edit.splitlines()
+    expect(len(before_lines) == len(after_lines),
+           "adding a source does not add or remove any lines")
+    changed = [(b, a) for b, a in zip(before_lines, after_lines) if b != a]
+    expect(len(changed) == 1 and changed[0][0].startswith("- **Source footage file(s):**"),
+           f"exactly one line changed, and it is the source-footage line ({changed})")
+
+    b3, i3 = parse_brief(made)
+    expect(not i3.has_errors, f"brief.md still parses cleanly after the edit: {i3.format()}")
+    expect(sorted(p.name for p in b3.source_files) == ["outside.mp4", "second_new_clip.mp4"],
+           f"parse_brief resolves both source files ({[p.name for p in b3.source_files]})")
+
+    # Follow the redirect: the CLI re-run requirement is stated in the actual
+    # served text, not only in a docstring.
+    landed = client.get(add_location)
+    expect("NOT automatically considered" in landed.text,
+           "the confirmation says new footage is not automatically considered for candidates")
+    expect("python clipper.py run" in landed.text,
+           "the confirmation tells you the exact command to run")
+
+    # A URL is refused through THIS endpoint specifically, not only at intake.
+    r = client.post("/ui/campaigns/second-camp/sources",
+                    data={"source_files": "https://example.com/new.mp4"},
+                    follow_redirects=False)
+    expect(r.status_code == 422, f"a URL is refused through the add-sources endpoint ({r.status_code})")
+    expect("looks like a URL" in r.text, "the rejection explains the hard boundary")
+    expect(not (made / "new.mp4").exists(), "no file is created for a rejected URL")
+
+    # An unknown / path-traversing campaign_id is refused, inherited for free
+    # from resolve_campaign -- the same validator every other route uses.
+    r = client.post("/ui/campaigns/does-not-exist/sources",
+                    data={"source_files": str(second_src)}, follow_redirects=False)
+    expect(r.status_code == 404, f"an unknown campaign id is refused ({r.status_code})")
+    r = client.post("/ui/campaigns/..%2Fetc/sources",
+                    data={"source_files": str(second_src)}, follow_redirects=False)
+    expect(r.status_code in (404, 422),
+           f"the add-sources route validates campaign_id like every other ({r.status_code})")
+
+    # The menu itself: inline SVG, a real form, a real /ui/ action -- checked
+    # directly off the shared chat-sidebar builder so it cannot depend on
+    # which page happened to render it.
+    sidebar_html = dashboard._chat_sidebar_html(CAMPAIGN_ID)
+    expect('id="add-toggle"' in sidebar_html, "the plus-sign button is in the chat panel")
+    expect("Add files" in sidebar_html, "the menu offers an 'Add files' item")
+    expect('<svg class="icon-paperclip"' in sidebar_html and "</svg>" in sidebar_html,
+           "the paperclip icon is inline SVG")
+    expect("<img" not in sidebar_html, "no raster image is used for either icon")
+    expect('fill="currentColor"' in sidebar_html and 'stroke="currentColor"' in sidebar_html,
+           "the icons paint with currentColor, same discipline as the wordmark")
+    add_form_actions = re.findall(r'<form class="add-files-form"[^>]*action="([^"]*)"', sidebar_html)
+    expect(add_form_actions and all(a.startswith("/ui/") for a in add_form_actions),
+           f"the add-files form posts back to this tool only: {add_form_actions}")
+
     r = client.get("/ui/campaigns/_template")
     expect(r.status_code == 422, f"a template/underscore id is refused ({r.status_code})")
     r = client.get("/ui/campaigns/does-not-exist")
@@ -631,6 +721,10 @@ if client is not None:
     expect("Global Campaign Requirements" in r.text, "the manual checklist is on the campaign page")
     expect("candidate_01" in r.text and "candidate_02" in r.text, "both clips are listed")
     expect("not rendered" in r.text, "an unrendered clip is labelled, not silently omitted")
+    expect('id="add-toggle"' in r.text and "Add files" in r.text,
+           "the campaign workspace's chat panel offers + -> Add files")
+    expect('<svg class="icon-paperclip"' in r.text,
+           "the paperclip icon is inline SVG on the campaign workspace")
 
     r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01")
     expect(r.status_code == 200, f"clip review page is 200 ({r.status_code})")
@@ -646,6 +740,10 @@ if client is not None:
            "approve/reject is visibly labelled as the user's own tracking")
     expect("does not submit, post, upload" in r.text,
            "the tracking control explicitly says it does not submit or post")
+    expect('id="add-toggle"' in r.text and "Add files" in r.text,
+           "the clip workspace's chat panel also offers + -> Add files")
+    expect('<svg class="icon-paperclip"' in r.text,
+           "the paperclip icon is inline SVG on the clip workspace")
 
     r = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_99")
     expect(r.status_code == 404, f"an unknown clip is 404 ({r.status_code})")
@@ -1421,10 +1519,17 @@ if client is not None:
         expect(not re.findall(r"<form[^>]*\smethod=\"(?!post|get)", html_text,
                               flags=re.I),
                f"{name}: no form uses an exotic method")
+    # The chat panel's "+ -> Add files" form is now on every workspace too, so
+    # there are TWO forms here, not one: the add-files form (chat-col, so it
+    # comes first in document order) and the local review-note form
+    # (context-col). Both still post back to this tool only.
     marks_actions = re.findall(r'<form[^>]*\saction="([^"]*)"', clip_html)
-    expect(marks_actions == [f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/mark"],
-           f"clip workspace: the ONLY form is the local review-note form, still "
-           f"pointed at this tool ({marks_actions})")
+    expect(marks_actions == [
+               f"/ui/campaigns/{CAMPAIGN_ID}/sources",
+               f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/mark",
+           ],
+           f"clip workspace: the add-files form and the local review-note form "
+           f"are the only forms, both still pointed at this tool ({marks_actions})")
 
     # ---- the rail -----------------------------------------------------------
     for name, html_text in (("campaign workspace", campaign_html),

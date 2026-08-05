@@ -430,6 +430,33 @@ function initChat(root) {
   });
 }
 
+/* --- "+" -> "Add files" menu ----------------------------------------------
+ *
+ * Pure progressive disclosure: no fetch, no navigation interception, nothing
+ * for the fetch-target guard to look at. The <form> this reveals is a real
+ * form with a real `/ui/...` action -- its submission is NEVER touched here,
+ * so it works identically whether or not this function ever runs. With
+ * scripting off, base.html's <noscript> override forces both panels open
+ * instead, so nothing here is required for the feature to work, only for it
+ * to start collapsed.
+ */
+function initAddMenu(root) {
+  const toggle = root.querySelector("#add-toggle");
+  const menuPanel = root.querySelector("#add-menu-panel");
+  const filesToggle = root.querySelector("#add-files-toggle");
+  const filesPanel = root.querySelector("#add-files-panel");
+  if (!toggle || !menuPanel || !filesToggle || !filesPanel) return;
+
+  toggle.addEventListener("click", function () {
+    const open = menuPanel.classList.toggle("open");
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  filesToggle.addEventListener("click", function () {
+    const open = filesPanel.classList.toggle("open");
+    filesToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+}
+
 /* --- context tabs --------------------------------------------------------
  *
  * A pure class swap. Every panel is server-rendered into the same response, so
@@ -587,4 +614,5 @@ document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initChat);
   document.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initShell);
+  document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initAddMenu);
 });

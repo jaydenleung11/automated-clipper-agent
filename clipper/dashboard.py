@@ -84,6 +84,7 @@ from fastapi.responses import (
 
 from . import llm_client
 from .brief import parse_brief
+from .errors import BriefError
 from .media import ffprobe_path
 from .requirements_config import load_global_requirements, manual_checklist
 from .tools import CampaignSession, ToolError, ToolResult
@@ -105,6 +106,10 @@ _VALID_MARKS = {"none", "approved", "rejected"}
 _CLIP_ID_RE = re.compile(r"^candidate_[0-9]{2,3}$")
 _STATIC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URLISH_RE = re.compile(r"^[a-z][a-z0-9+.-]*://|^www\.", re.IGNORECASE)
+# The exact label _field("Source footage file(s)", ...) writes in _brief_markdown.
+# Used by _add_sources_to_brief for a TARGETED line edit -- see that function's
+# docstring for why the whole file is never regenerated.
+_SOURCE_LINE_RE = re.compile(r"^- \*\*Source footage file\(s\):\*\* .*$", re.MULTILINE)
 
 _MEDIA_TYPES = {
     ".css": "text/css; charset=utf-8",
@@ -869,6 +874,7 @@ def _workspace_response(
     chat_ready: bool = True,
     workspace_class: str = "",
     fragment: bool = False,
+    banners: str = "",
 ) -> HTMLResponse:
     """A workspace, whole or as just its context column.
 
@@ -912,7 +918,7 @@ def _workspace_response(
         "workspace.html", workspace_class=workspace_class, chat=chat, context=context
     )
     return page(
-        title, body, banners=_env_banners(), nav=_nav("list"), rail=rail, wide=True
+        title, body, banners=banners + _env_banners(), nav=_nav("list"), rail=rail, wide=True
     )
 
 
@@ -988,6 +994,71 @@ def _not_runnable_chat_html(campaign_dir: Path) -> str:
     )
 
 
+# Inline SVGs, `fill`/`stroke="currentColor"` -- same reasoning as the wordmark
+# in base.html (see DESIGN-NOTES.md "The wordmark"): no web font, no raster
+# image that could not be recoloured from CSS, inline rather than an <img> so
+# it inherits currentColor from its host. A plain "+", drawn as one path so it
+# reads clearly at 14px; a paperclip for "Add files", built from stroke
+# segments rather than filled shapes because a clip is a bent wire, not a
+# solid glyph.
+_ICON_PLUS = (
+    '<svg class="icon-plus" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+    '<path fill="currentColor" d="M7 0h2v7h7v2h-7v7h-2v-7h-7v-2h7z"/></svg>'
+)
+_ICON_PAPERCLIP = (
+    '<svg class="icon-paperclip" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+    '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+    'stroke-linejoin="round" d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l9.19-9.19a4 '
+    '4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>'
+)
+
+
+def _add_menu_html(campaign_id: str) -> str:
+    """The "+" -> "Add files" entry point that adds REAL source footage to an
+    EXISTING campaign, from inside the chat panel.
+
+    This adds files to the CAMPAIGN (copied into its folder, and its brief.md's
+    source list updated), not a reference attached to one chat turn -- see
+    `_add_sources_to_brief`. It deliberately does not trigger candidate
+    generation; the panel says so, and so does the redirect that follows a
+    successful submit.
+
+    Works with JavaScript OFF: the <form> here is a real form posting a real
+    urlencoded body to a real `/ui/...` path, and nothing about its submission
+    is intercepted anywhere in this codebase. The two-step reveal ("+" opens a
+    menu; "Add files" opens the panel) is pure progressive disclosure -- the
+    `<noscript>` override in base.html (same technique already used for the tab
+    strip) forces both open, so with scripting off this collapses to a plain,
+    always-visible "add files" section instead of becoming unreachable.
+    """
+    return (
+        '<div class="add-menu" id="add-menu">'
+        '<button type="button" class="add-toggle" id="add-toggle" '
+        'aria-haspopup="true" aria-expanded="false" aria-controls="add-menu-panel">'
+        f"{_ICON_PLUS}"
+        '<span class="visually-hidden">Add to this campaign</span>'
+        "</button>"
+        '<div class="add-menu-panel" id="add-menu-panel">'
+        '<button type="button" class="add-menu-item" id="add-files-toggle" '
+        'aria-expanded="false" aria-controls="add-files-panel">'
+        f'{_ICON_PAPERCLIP}<span>Add files</span></button>'
+        '<div class="add-files-panel" id="add-files-panel">'
+        '<p class="hint">Add source footage you already have on this machine to '
+        "this campaign &mdash; copied onto disk here, exactly like intake, so a "
+        "future run can pick it up. This does NOT run candidate generation: "
+        f'run <code>python clipper.py run {esc(campaign_id)}</code> yourself '
+        "afterward to have this new footage considered.</p>"
+        f'<form class="add-files-form" method="post" '
+        f'action="/ui/campaigns/{esc(campaign_id)}/sources">'
+        '<label for="add-files-input">Local file path(s) already on this machine, '
+        "one per line</label>"
+        '<textarea id="add-files-input" name="source_files" rows="3" required '
+        'placeholder="C:\\path\\to\\new_clip.mp4"></textarea>'
+        '<button type="submit">Add to campaign</button>'
+        "</form></div></div></div>"
+    )
+
+
 def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
     # NAME AND INNER MARKUP ARE LOAD-BEARING. `class="sidebar"` +
     # `data-campaign-id` is app.js's bootstrap selector, and every id below is
@@ -1003,6 +1074,7 @@ def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
         '<p class="hint">Ask for an edit in plain language. Every edit is re-rendered '
         "from the original source footage, then re-checked by deterministic Python. "
         "The verdicts below come from that check, not from what the model says.</p>"
+        f"{_add_menu_html(campaign_id)}"
         '<div class="provider-banner" id="provider-banner"></div>'
         '<div class="turns" id="turns"></div>'
         '<form class="chat-form" id="chat-form">'
@@ -1479,6 +1551,69 @@ def _place_sources(sources: list[Path], campaign_dir: Path) -> list[str]:
     return names
 
 
+def _add_sources_to_brief(campaign_dir: Path, raw_paths: str) -> tuple[list[str], list[str]]:
+    """Add REAL new source footage to an EXISTING campaign.
+
+    Returns `(new_names, combined_names)`. Raises `ValueError` on anything that
+    should stop the request -- a URL, a missing/empty file, a destination name
+    collision, or a brief.md this function cannot safely edit. Never a silent
+    no-op.
+
+    This is a TARGETED LINE EDIT, not a regenerate. `_brief_markdown()` builds
+    a brief.md from a form-values dict, but a real campaign's brief.md may have
+    been hand-edited after intake -- the quality checklist ticked, a style
+    reference filled in, other REQUIRED items added by hand -- and there is no
+    persisted values-dict to regenerate it from faithfully. Rebuilding the file
+    from `_brief_markdown()` here would silently discard all of that. Instead:
+    read the raw text, find the ONE line `_field("Source footage file(s)", ...)`
+    wrote, and replace only that line's value. Every other byte of the file --
+    including anything hand-edited -- survives untouched.
+
+    Reuses `_validate_sources` and `_place_sources` exactly as intake does, so
+    URL refusal and the "no multipart, paths only" rule apply here for free.
+    """
+    brief_path = campaign_dir / "brief.md"
+    try:
+        raw_text = brief_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Could not read this campaign's brief.md: {exc}") from exc
+
+    try:
+        brief, issues = parse_brief(campaign_dir)
+    except BriefError as exc:
+        raise ValueError(f"Could not read this campaign's brief.md: {exc}") from exc
+    if brief is None:
+        raise ValueError("Could not read this campaign's brief.md.")
+
+    sources = _validate_sources(raw_paths)
+    new_names = _place_sources(sources, campaign_dir)
+
+    # Same expression `_place_sources` uses internally for a file already
+    # placed in the campaign folder, applied to the sources the brief already
+    # listed -- so the combined list is in one consistent shape either way.
+    root = campaign_dir.resolve()
+    existing_names = [p.relative_to(root).as_posix() for p in brief.source_files]
+    combined: list[str] = []
+    for name in existing_names + new_names:
+        if name not in combined:
+            combined.append(name)
+
+    match = _SOURCE_LINE_RE.search(raw_text)
+    if match is None:
+        # Defensive, not expected for anything created via intake or
+        # campaigns/_template -- fail loudly rather than guess where to insert
+        # a line into a brief.md this function does not recognise the shape of.
+        raise ValueError(
+            "Could not find the 'Source footage file(s)' line in brief.md to "
+            "update -- this brief may not have been created by this tool's "
+            "intake form. Add the file path there by hand instead."
+        )
+    new_line = "- **Source footage file(s):** " + ", ".join(combined)
+    updated_text = raw_text[: match.start()] + new_line + raw_text[match.end():]
+    brief_path.write_text(updated_text, encoding="utf-8")
+    return new_names, combined
+
+
 def _field(label: str, value: str) -> str:
     return f"- **{label}:** {value}\n" if value else ""
 
@@ -1549,6 +1684,45 @@ def _brief_markdown(values: dict, source_names: list[str], duration: str) -> str
     return "".join(parts)
 
 
+@router.post("/ui/campaigns/{campaign_id}/sources", include_in_schema=False)
+async def campaign_add_sources(campaign_id: str, request: Request) -> Response:
+    """Add REAL new source footage to an EXISTING campaign, from the chat
+    panel's "+" -> "Add files" menu.
+
+    Same error-handling shape as `clip_mark`: an unusable campaign id is 422,
+    an unknown campaign is 404, and anything `_add_sources_to_brief` refuses
+    (a URL, a missing/empty file, a name collision, a brief.md this function
+    cannot safely edit) is 422 via `error_page`.
+
+    Deliberately does NOT trigger candidate generation -- that stays a long,
+    CLI-only ffmpeg job kept out of the request path, same as every other
+    "not ready" message in this module. The redirect target says so in text a
+    test asserts on, not only in a docstring nobody using the page will read.
+    """
+    try:
+        campaign_dir = resolve_campaign(campaign_id)
+    except llm_client.InvalidRequest as exc:
+        return error_page(422, "Invalid campaign id", str(exc))
+    except llm_client.CampaignNotFound as exc:
+        return error_page(404, "Campaign not found", str(exc))
+
+    form = await form_values(request)
+    try:
+        new_names, _combined = _add_sources_to_brief(campaign_dir, form.get("source_files", ""))
+    except ValueError as exc:
+        return error_page(422, "Could not add source footage", str(exc))
+
+    notice = (
+        f"Added {', '.join(new_names)} to this campaign's source footage. "
+        "This is NOT automatically considered for candidate generation -- run "
+        f"python clipper.py run {campaign_dir} yourself to have it considered."
+    )
+    return RedirectResponse(
+        f"/ui/campaigns/{campaign_id}?notice=" + urllib.parse.quote(notice),
+        status_code=303,
+    )
+
+
 @router.get(
     "/ui/campaigns/{campaign_id}/compare",
     response_class=HTMLResponse,
@@ -1612,7 +1786,15 @@ def compare_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
 @router.get(
     "/ui/campaigns/{campaign_id}", response_class=HTMLResponse, include_in_schema=False
 )
-def campaign_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
+def campaign_page(campaign_id: str, fragment: int = 0, notice: str = "") -> HTMLResponse:
+    """`notice` is a one-shot flash message, read off the query string on the
+    303 that `campaign_add_sources` issues after adding source footage --
+    there is no session store in this app, so the confirmation text (including
+    the explicit "run the CLI yourself, nothing was generated" line) travels
+    in the redirect URL rather than in server state. It is rendered as an
+    ordinary banner and never persisted; reloading the page without the query
+    string drops it, which is the correct behaviour for a one-time
+    confirmation."""
     try:
         campaign_dir = resolve_campaign(campaign_id)
     except llm_client.InvalidRequest as exc:
@@ -1622,6 +1804,7 @@ def campaign_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
 
     view = build_campaign_view(campaign_dir)
     rail = campaign_rail_html(view.campaign_id)
+    notice_banner = _banner("info", notice) if notice else ""
 
     if not view.ready:
         head = (
@@ -1646,6 +1829,7 @@ def campaign_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
             chat=_not_runnable_chat_html(campaign_dir),
             rail=rail,
             fragment=bool(fragment),
+            banners=notice_banner,
         )
 
     required_rows = "".join(
@@ -1719,6 +1903,7 @@ def campaign_page(campaign_id: str, fragment: int = 0) -> HTMLResponse:
         chat=_chat_sidebar_html(view.campaign_id),
         rail=rail,
         fragment=bool(fragment),
+        banners=notice_banner,
     )
 
 
