@@ -1993,6 +1993,7 @@ class ProviderRouter:
         self.attempts: list[ProviderAttempt] = []
         # Tiers that rejected `parallel_tool_calls` once; do not re-send it.
         self._no_parallel_param: set[str] = set()
+        self._no_response_format: set[str] = set()
         # Model discovery. Off by default in unit tests (a fake client has no
         # catalogue), on for real use.
         self.resolver = resolver if resolver is not None else MODEL_RESOLVER
@@ -2066,6 +2067,8 @@ class ProviderRouter:
         """One HTTP round-trip, with the optional-param degrade."""
         if config.name in self._no_parallel_param:
             payload.pop("parallel_tool_calls", None)
+        if config.name in self._no_response_format:
+            payload.pop("response_format", None)
         try:
             return self.client_for(config).chat.completions.create(**payload)
         except ChatError:
@@ -2079,6 +2082,18 @@ class ProviderRouter:
                 # safe: execution is serialised in Python regardless.
                 self._no_parallel_param.add(config.name)
                 payload.pop("parallel_tool_calls", None)
+                return self.client_for(config).chat.completions.create(**payload)
+            if "response_format" in redact(exc) and "response_format" in payload:
+                # Only `extract_brief_fields` ever sends this -- the chat loop
+                # never does -- so this branch is inert for every existing
+                # call site. json_object mode is confirmed on every Groq model
+                # (the acting primary) but was NOT verified across the other
+                # three tiers, so a tier that rejects the param outright still
+                # gets one retry on the strength of the prompt's own explicit
+                # "respond with ONLY a JSON object" instruction, rather than
+                # failing outright over one optional parameter.
+                self._no_response_format.add(config.name)
+                payload.pop("response_format", None)
                 return self.client_for(config).chat.completions.create(**payload)
             raise
 
@@ -2804,3 +2819,137 @@ def run_chat_turn(
             history.load_note = None
         engine = ChatEngine(session, history, client)
         return engine.run_turn(user_message, campaign_id=campaign_id)
+
+
+# ==========================================================================
+# Intake-time brief extraction
+# ==========================================================================
+#
+# Separate from, and does not touch, the chat loop above. Whop-style clipping
+# campaigns typically ship a Google Doc of instructions -- tagging rules, FTC
+# disclosure, on-screen text, logo requirements, editing guidelines, what is
+# not allowed -- that a user currently has to split by hand across the intake
+# form's fields. This turns PASTED TEXT (never a URL -- fetching the doc
+# itself would be exactly the auto-sourcing this project's hard boundary
+# forbids) into a best-effort pre-fill of that same form. The user still
+# reviews and edits every field before the real, completely unchanged
+# `new_campaign_submit` validation runs -- this never writes a campaign, a
+# brief.md, or a file; it only proposes values for a form a human must submit.
+#
+# Reuses the SAME provider fallback chain as chat, not a second one -- see
+# "one provider chain, not a second hand-maintained copy" elsewhere in this
+# file. No tools, no multi-turn loop: one JSON-mode completion.
+
+# Keys the model is allowed to propose. Deliberately excludes `source_files`
+# and `campaign_id`: the model has no access to this machine's filesystem and
+# must never be trusted to propose a path, let alone a URL that `_validate_sources`
+# would then have to catch. Kept out of the schema AND stripped again on the
+# way out, so an instruction-ignoring model cannot smuggle either back in.
+EXTRACTION_KEYS = (
+    "campaign_name", "source_platform", "target_platforms", "payout",
+    "duration", "aspect_ratio", "required_audio", "on_screen_text",
+    "hashtags", "other_required", "tone", "moment_type", "cta",
+    "reference_posts", "why_it_worked", "editing_patterns", "candidate_count",
+)
+_FORBIDDEN_EXTRACTION_KEYS = frozenset({"source_files", "campaign_id"})
+
+_EXTRACTION_MAX_CHARS = 20_000
+
+_EXTRACTION_SYSTEM_PROMPT = """You extract structured campaign-brief fields from a UGC clipping campaign's instructions document, pasted below as plain text. You are filling in a FORM a human will review and edit before anything is created -- you are proposing a best-effort starting point, not making a final decision.
+
+Rules, all absolute:
+1. Never invent a value. If the text does not state something, leave that field as an empty string ("" or [] as typed below). A field left empty is correct; a guessed field is not.
+2. For on_screen_text, hashtags, and every line of other_required: use the text's OWN wording, verbatim, character for character. These are later checked against the rendered clip exactly as written here -- do not paraphrase, do not summarise, do not correct spelling, do not change capitalisation.
+3. duration: use the text's own duration language if stated (e.g. "15-60 seconds", "under 60s", "at least 15s"). Do not convert units or invent a number that was not written.
+4. other_required is a JSON array of separate, verbatim requirement lines, one requirement per entry, in the order they appear in the source (this covers logo/on-camera rules, disallowed content, and anything else that does not fit the other fields). Do not merge multiple requirements into one entry, and do not split one requirement across several.
+5. hashtags: only tags/mentions the text says are REQUIRED on the post, space separated, exactly as written including the # or @. FTC disclosure sometimes needs to appear as a hashtag AND separately as on-screen text -- if the source text says both, populate both fields, do not pick one.
+6. Never propose a file path, a folder name, or a URL for anything. You have no access to this machine's files.
+
+Respond with ONLY a JSON object, no prose before or after, with exactly these keys and no others, every value a string except other_required which is an array of strings:
+{"campaign_name": "", "source_platform": "", "target_platforms": "", "payout": "", "duration": "", "aspect_ratio": "", "required_audio": "", "on_screen_text": "", "hashtags": "", "other_required": [], "tone": "", "moment_type": "", "cta": "", "reference_posts": "", "why_it_worked": "", "editing_patterns": "", "candidate_count": ""}"""
+
+
+@dataclass
+class BriefExtraction:
+    """A pre-fill proposal for the new-campaign form. Never written to disk
+    directly -- the caller merges `fields` into the same `values` dict the
+    form itself produces, and the existing, unchanged intake validation runs
+    exactly as it does for a hand-typed submission."""
+
+    fields: dict[str, str]
+    provider_label: str
+    provider_fallback: bool
+    notice: str = ""
+
+
+def extract_brief_fields(
+    pasted_text: str, *, router: Optional["ProviderRouter"] = None
+) -> BriefExtraction:
+    """One-shot, tool-free extraction. Raises ChatError subclasses -- the same
+    vocabulary `/chat` already uses -- rather than a new error shape."""
+    text = (pasted_text or "").strip()
+    if not text:
+        raise InvalidRequest(
+            "Paste the campaign brief's text first -- there is nothing to extract from."
+        )
+    if len(text) > _EXTRACTION_MAX_CHARS:
+        raise InvalidRequest(
+            f"That's {len(text):,} characters -- over the {_EXTRACTION_MAX_CHARS:,} "
+            "limit. Paste just the requirements section, not the whole document."
+        )
+
+    active_router = router if router is not None else ProviderRouter()
+    try:
+        response, config = active_router.complete(
+            messages=[
+                {"role": "system", "content": _EXTRACTION_SYSTEM_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=1500,
+        )
+    except ChatError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never let a raw provider error reach the UI
+        raise UpstreamFailure(
+            f"Could not reach any provider to parse this text: {redact(str(exc))}"
+        ) from exc
+
+    raw = ""
+    try:
+        raw = response.choices[0].message.content or ""
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("response was valid JSON but not an object")
+    except (json.JSONDecodeError, ValueError, AttributeError, IndexError) as exc:
+        raise UpstreamFailure(
+            f"{config.label} did not return a usable structured response "
+            f"({type(exc).__name__}). Nothing was pre-filled -- fill the form "
+            f"by hand, or try again."
+        ) from None
+
+    for bad in _FORBIDDEN_EXTRACTION_KEYS:
+        parsed.pop(bad, None)
+
+    fields: dict[str, str] = {}
+    for key in EXTRACTION_KEYS:
+        value = parsed.get(key, "")
+        if key == "other_required" and isinstance(value, list):
+            fields[key] = "\n".join(str(v).strip() for v in value if str(v).strip())
+        else:
+            fields[key] = str(value or "").strip()
+
+    is_primary = config.name == active_router.chain[0].name
+    notice = ""
+    if not is_primary:
+        notice = (
+            f"Parsed by a fallback provider ({config.label}), not the primary tier. "
+            f"Review the fields below carefully before creating the campaign."
+        )
+
+    return BriefExtraction(
+        fields=fields,
+        provider_label=config.label,
+        provider_fallback=not is_primary,
+        notice=notice,
+    )

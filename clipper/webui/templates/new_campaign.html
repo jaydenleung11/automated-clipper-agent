@@ -8,58 +8,78 @@
   </p>
 </section>
 
+<section class="card paste-brief">
+  <h2>Paste the campaign brief (optional)</h2>
+  <p class="hint">
+    Paste the text of the brief document Whop/Clipping Culture campaigns usually
+    ship as a Google Doc, and the fields below get a proposed starting point.
+    <strong>This proposes a starting point from the pasted text &mdash; review every field before creating the campaign. Nothing here is verified until you submit.</strong>
+    It never touches source footage file paths &mdash; those are always typed by you.
+  </p>
+  ${paste_notice}
+  <form method="post" action="/ui/campaigns/new/parse">
+    <label>Pasted brief text
+      <textarea name="pasted_text" rows="8"
+                placeholder="Paste the whole requirements section here&hellip;">${pasted_text}</textarea>
+    </label>
+    <button type="submit">Propose field values from this text</button>
+  </form>
+</section>
+
 <form class="card intake" method="post" action="/ui/campaigns/new">
   <h2>Basics</h2>
   <label>Campaign folder id <span class="req">required</span>
-    <input name="campaign_id" required placeholder="acme-launch"
+    <input name="campaign_id" required placeholder="acme-launch" value="${v_campaign_id}"
            pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}">
     <em>Letters, digits, dot, dash, underscore. This is the folder name and the id the chat endpoint uses.</em>
   </label>
   <label>Campaign name
-    <input name="campaign_name" placeholder="Acme launch - Clipping Culture">
+    <input name="campaign_name" placeholder="Acme launch - Clipping Culture" value="${v_campaign_name}">
   </label>
   <label>Source platform (Whop group)
-    <input name="source_platform" placeholder="Clipping Culture">
+    <input name="source_platform" placeholder="Clipping Culture" value="${v_source_platform}">
   </label>
   <label>Target posting platform(s)
-    <input name="target_platforms" placeholder="TikTok / IG Reels / YT Shorts">
+    <input name="target_platforms" placeholder="TikTok / IG Reels / YT Shorts" value="${v_target_platforms}">
   </label>
   <label>Payout structure
-    <input name="payout" placeholder="per 1k views - for your own tracking, not used by the tool">
+    <input name="payout" placeholder="per 1k views - for your own tracking, not used by the tool" value="${v_payout}">
   </label>
   <label>Source footage &mdash; local file path(s), one per line <span class="req">required</span>
     <textarea name="source_files" rows="3" required
               placeholder="C:\Users\you\Videos\interview_raw.mp4"></textarea>
     <em>Files you downloaded yourself. Each is copied into the campaign folder, because
-        the brief parser only resolves sources that live inside it. Nothing is fetched.</em>
+        the brief parser only resolves sources that live inside it. Nothing is fetched.
+        Never pre-filled by the paste-brief proposal above &mdash; you always type this
+        yourself.</em>
   </label>
 
   <h2>REQUIRED elements <span class="hint">breaking these is what gets a submission rejected</span></h2>
   <label>Min/max duration <span class="req">required</span>
-    <input name="duration" required placeholder="15-60s">
+    <input name="duration" required placeholder="15-60s" value="${v_duration}">
     <em>Not guessable, so it is not optional here either. e.g. <code>15-60s</code>, <code>min 15s max 60s</code>, <code>under 60 seconds</code>.</em>
   </label>
   <label>Required format / aspect ratio
-    <input name="aspect_ratio" value="9:16" placeholder="9:16">
+    <input name="aspect_ratio" value="${v_aspect_ratio}" placeholder="9:16">
   </label>
   <label>Required audio
-    <input name="required_audio" placeholder="exact filename in this folder, or leave blank for source audio">
+    <input name="required_audio" placeholder="exact filename in this folder, or leave blank for source audio" value="${v_required_audio}">
     <em>If the brief mandates an exact track, put that file in the campaign folder yourself. The tool will not fetch audio.</em>
   </label>
   <label>Required on-screen text / captions
-    <input name="on_screen_text" placeholder="exact wording if the brief specifies it">
+    <input name="on_screen_text" placeholder="exact wording if the brief specifies it" value="${v_on_screen_text}">
   </label>
   <label>Required hashtags / tags
-    <input name="hashtags" placeholder="#acme #ad @acme">
+    <input name="hashtags" placeholder="#acme #ad @acme" value="${v_hashtags}">
   </label>
   <label>Other hard requirements (one per line, pasted verbatim)
-    <textarea name="other_required" rows="3"></textarea>
+    <textarea name="other_required" rows="3">${v_other_required}</textarea>
   </label>
 
   <h2>Creative guidance <span class="hint">flexible</span></h2>
-  <label>Tone / vibe <input name="tone"></label>
-  <label>What kind of moment to clip <input name="moment_type"></label>
-  <label>CTA to include <input name="cta"></label>
+  <label>Tone / vibe <input name="tone" value="${v_tone}"></label>
+  <label>What kind of moment to clip <input name="moment_type" value="${v_moment_type}"></label>
+  <label>CTA to include <input name="cta" value="${v_cta}"></label>
 
   <h2>Style reference</h2>
   <p class="hint">
@@ -67,13 +87,13 @@
     YouTube Trending. Fill this in: it is what makes the generator lean toward the edit
     style that is actually working.
   </p>
-  <label>Reference post(s) looked at <input name="reference_posts"></label>
-  <label>Why it worked <input name="why_it_worked"></label>
-  <label>Editing patterns to borrow <input name="editing_patterns"></label>
+  <label>Reference post(s) looked at <input name="reference_posts" value="${v_reference_posts}"></label>
+  <label>Why it worked <input name="why_it_worked" value="${v_why_it_worked}"></label>
+  <label>Editing patterns to borrow <input name="editing_patterns" value="${v_editing_patterns}"></label>
 
   <h2>Notes for the tool</h2>
-  <label>Number of candidate clips wanted <input name="candidate_count" value="4"></label>
-  <label>Anything to avoid clipping <input name="avoid"></label>
+  <label>Number of candidate clips wanted <input name="candidate_count" value="${v_candidate_count}"></label>
+  <label>Anything to avoid clipping <input name="avoid" value="${v_avoid}"></label>
 
   <button type="submit">Create campaign folder</button>
   <p class="hint">

@@ -1437,11 +1437,81 @@ def _nav(active: str) -> str:
     )
 
 
+# Every field the intake form's inputs/textareas carry, other than
+# `campaign_id` (handled separately -- resubmitting a taken id is still an
+# error, but the id itself is not part of the pre-fill/extraction surface) and
+# `source_files`, which is EXCLUDED from this list on purpose: it must never be
+# populated from anything but what the user typed into that one textarea, not
+# from a validation-error redisplay and never from the paste-brief proposal.
+# See `_render_new_campaign_form`'s docstring for why `source_files` is kept
+# structurally apart from the rest of this list rather than merely omitted by
+# convention.
+_INTAKE_TEXT_FIELDS = (
+    "campaign_id", "campaign_name", "source_platform", "target_platforms",
+    "payout", "duration", "aspect_ratio", "required_audio", "on_screen_text",
+    "hashtags", "other_required", "tone", "moment_type", "cta",
+    "reference_posts", "why_it_worked", "editing_patterns", "candidate_count",
+    "avoid",
+)
+_INTAKE_FIELD_DEFAULTS = {"aspect_ratio": "9:16", "candidate_count": "4"}
+
+# The disclaimer beside the paste-brief box. Kept as one constant so the route
+# handler and any future test quote the same wording as the template.
+PASTE_BRIEF_DISCLAIMER = (
+    "This proposes a starting point from the pasted text -- review every field "
+    "before creating the campaign. Nothing here is verified until you submit."
+)
+
+
+def _render_new_campaign_form(
+    *,
+    values: Optional[dict] = None,
+    pasted_text: str = "",
+    error: str = "",
+    notice: str = "",
+    status: int = 200,
+) -> HTMLResponse:
+    """The one place `new_campaign.html` is rendered.
+
+    `values` pre-fills the intake fields -- either what the user just typed
+    (redisplaying a validation error without wiping the form) or what
+    `extract_brief_fields` proposed. Either way `source_files` is NEVER read
+    from `values`: that key is not in `_INTAKE_TEXT_FIELDS`, so there is no
+    code path here through which pasted-doc text, or a resubmitted value,
+    could land in the one field that is supposed to be hand-typed local paths
+    every time. Defaults (`aspect_ratio`, `candidate_count`) only apply on a
+    fresh, values-less page load -- once `values` is supplied (error
+    redisplay or an extraction result) the caller's dict wins even where a key
+    is missing/blank, so a validation-error redisplay shows exactly what the
+    user submitted rather than silently reintroducing a default they had
+    cleared.
+    """
+    have_values = values is not None
+    src = values or {}
+    template_values = {}
+    for key in _INTAKE_TEXT_FIELDS:
+        raw = src.get(key)
+        if raw is None and not have_values:
+            raw = _INTAKE_FIELD_DEFAULTS.get(key, "")
+        template_values[f"v_{key}"] = esc(raw or "")
+
+    banner = _banner("danger", error) if error else ""
+    paste_notice = _banner("warn", notice) if notice else ""
+    body = render(
+        "new_campaign.html",
+        campaigns_dir=esc(campaigns_dir()),
+        pasted_text=esc(pasted_text),
+        paste_notice=paste_notice,
+        **template_values,
+    )
+    return page(
+        "New campaign", body, banners=banner + _env_banners(), nav=_nav("new"), status=status
+    )
+
+
 @router.get("/ui/campaigns/new", response_class=HTMLResponse, include_in_schema=False)
 def new_campaign_form(error: str = "") -> HTMLResponse:
-    banner = _banner("danger", error) if error else ""
-    body = render("new_campaign.html", campaigns_dir=esc(campaigns_dir()))
-    return page("New campaign", body, banners=banner + _env_banners(), nav=_nav("new"))
+    return _render_new_campaign_form(error=error)
 
 
 @router.post("/ui/campaigns/new", include_in_schema=False)
@@ -1458,18 +1528,18 @@ async def new_campaign_submit(request: Request) -> Response:
                 "guess it. Write it as e.g. '15-60s'."
             )
     except ValueError as exc:
-        return _new_campaign_error(str(exc))
+        return _new_campaign_error(str(exc), values)
 
     campaign_dir = campaigns_dir() / campaign_id
     try:
         campaign_dir.mkdir(parents=True, exist_ok=False)
     except OSError as exc:
-        return _new_campaign_error(f"Could not create the campaign folder: {exc}")
+        return _new_campaign_error(f"Could not create the campaign folder: {exc}", values)
 
     try:
         names = _place_sources(sources, campaign_dir)
     except (OSError, ValueError) as exc:
-        return _new_campaign_error(f"Could not place the source footage: {exc}")
+        return _new_campaign_error(f"Could not place the source footage: {exc}", values)
 
     (campaign_dir / "brief.md").write_text(
         _brief_markdown(values, names, duration), encoding="utf-8"
@@ -1481,14 +1551,61 @@ async def new_campaign_submit(request: Request) -> Response:
     return RedirectResponse(f"/ui/campaigns/{campaign_id}", status_code=303)
 
 
-def _new_campaign_error(message: str) -> HTMLResponse:
-    body = render("new_campaign.html", campaigns_dir=esc(campaigns_dir()))
-    return page(
-        "New campaign",
-        body,
-        banners=_banner("danger", message),
-        nav=_nav("new"),
-        status=422,
+def _new_campaign_error(message: str, values: Optional[dict] = None) -> HTMLResponse:
+    """Redisplay the intake form with what the user typed still in it.
+
+    `values` here is the raw submitted dict -- it still includes
+    `source_files`, but `_render_new_campaign_form` never reads that key out
+    of it, so the textarea is not re-populated from this either; the user
+    retypes/re-pastes paths on a validation error, same as before this
+    function started preserving the rest of the form.
+    """
+    return _render_new_campaign_form(values=values, error=message, status=422)
+
+
+@router.post("/ui/campaigns/new/parse", include_in_schema=False)
+async def new_campaign_parse(request: Request) -> Response:
+    """Propose intake field values from a pasted campaign-brief document.
+
+    Writes nothing. Calls `llm_client.extract_brief_fields`, which itself
+    never raises for "the model found nothing" -- only for a genuinely
+    unusable paste or a provider-chain failure, both `llm_client.ChatError`
+    subclasses -- and re-renders the SAME intake form this module already
+    serves, pre-filled with the proposal. The real "Create campaign folder"
+    submit button, and every check `new_campaign_submit` runs, are completely
+    unchanged: this only ever populates the values dict that flows into that
+    existing form.
+    """
+    posted = await form_values(request)
+    pasted_text = posted.get("pasted_text", "")
+
+    try:
+        result = llm_client.extract_brief_fields(pasted_text)
+    except llm_client.ChatError as exc:
+        return _render_new_campaign_form(
+            pasted_text=pasted_text,
+            error=(
+                "Could not parse the pasted text, so nothing was pre-filled: "
+                f"{exc} You can still fill in every field below by hand."
+            ),
+            status=exc.status_code,
+        )
+
+    notice = result.notice if result.provider_fallback else ""
+    # Belt and suspenders on top of llm_client's own EXTRACTION_KEYS schema and
+    # its _FORBIDDEN_EXTRACTION_KEYS strip: neither of those can currently let
+    # `source_files` or `campaign_id` reach `result.fields`, but this route
+    # should not depend on staying in sync with a guarantee made in a
+    # different file to keep that true. Stripped again here, structurally,
+    # rather than trusted -- the same reasoning `_render_new_campaign_form`'s
+    # docstring already gives for why `source_files` has no template
+    # placeholder at all, applied one layer earlier, at the merge itself.
+    fields = {
+        k: v for k, v in result.fields.items()
+        if k not in ("source_files", "campaign_id")
+    }
+    return _render_new_campaign_form(
+        values=fields, pasted_text=pasted_text, notice=notice
     )
 
 

@@ -3089,6 +3089,171 @@ expect('host: str = HOST' in SERVER_SOURCE and 'HOST = "127.0.0.1"' in SERVER_SO
        "the server binds loopback only -- there is no auth layer in Step 2")
 
 
+print("\n=== intake brief extraction: pasted text -> a form pre-fill proposal ===")
+# Separate from the chat loop entirely -- reuses the SAME ProviderRouter, no
+# tools, one JSON-mode completion. Never writes anything; only ever returns
+# values the caller merges into the intake form's `values` dict, which the
+# existing, unchanged new_campaign_submit validation still runs against.
+
+def _extraction_router(reply_json, provider=ALL_PROVIDERS[1], key="groq"):
+    client = FakeClient([FakeResponse(FakeMessage(content=reply_json))])
+    router = ProviderRouter([provider], {key: client}, discover_models=False)
+    return router, client
+
+_FULL_REPLY = json.dumps({
+    "campaign_name": "Acme Launch", "source_platform": "Clipping Culture",
+    "target_platforms": "TikTok", "payout": "per 1k views",
+    "duration": "15-60 seconds", "aspect_ratio": "9:16",
+    "required_audio": "", "on_screen_text": "SHOP NOW at Acme.com",
+    "hashtags": "#acme #ad @acmehq",
+    "other_required": ["Keep the Acme logo visible", "No competitor products on camera"],
+    "tone": "hype", "moment_type": "punchy one-liners", "cta": "link in bio",
+    "reference_posts": "", "why_it_worked": "", "editing_patterns": "fast cuts",
+    "candidate_count": "3",
+})
+
+print("\n-- happy path: full response, primary tier answers --")
+_router, _client = _extraction_router(_FULL_REPLY)
+_result = llm_client.extract_brief_fields("(pasted brief text)", router=_router)
+expect(_result.fields["campaign_name"] == "Acme Launch", "a plain field round-trips")
+expect(_result.fields["on_screen_text"] == "SHOP NOW at Acme.com",
+       "on-screen text is preserved VERBATIM, no normalisation")
+expect(_result.fields["other_required"] ==
+       "Keep the Acme logo visible\nNo competitor products on camera",
+       f"other_required's JSON array becomes one line per requirement, in "
+       f"order ({_result.fields['other_required']!r})")
+expect(_result.provider_label == "Groq", "reports which tier actually answered")
+expect(_result.provider_fallback is False, "the primary tier answering is not a fallback")
+expect(_result.notice == "", "no fallback notice when the primary tier answered")
+
+print("\n-- a tier that rejects response_format gets one retry without it --")
+# json_object mode is confirmed on every Groq model (checked against Groq's
+# own docs), but was NOT verified across the other three tiers -- this is the
+# same optional-param degrade already established for parallel_tool_calls,
+# generalised, and it is inert for the existing chat loop: ChatEngine never
+# sends response_format at all, only extract_brief_fields does.
+class _RejectsResponseFormat(FakeClient):
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        if len(self.requests) == 1:
+            raise Boom("Unrecognized request argument supplied: response_format",
+                       status_code=400)
+        return FakeResponse(FakeMessage(content=_FULL_REPLY))
+_degrade_client = _RejectsResponseFormat([])
+_router_degrade = ProviderRouter([ALL_PROVIDERS[1]], {"groq": _degrade_client},
+                                  discover_models=False)
+_result_degrade = llm_client.extract_brief_fields("text", router=_router_degrade)
+expect(len(_degrade_client.requests) == 2,
+       f"one rejected attempt, one retry ({len(_degrade_client.requests)} calls made)")
+expect("response_format" in _degrade_client.requests[0],
+       "the first attempt DID ask for JSON mode")
+expect("response_format" not in _degrade_client.requests[1],
+       "...and the retry dropped exactly that param, nothing else")
+expect(_result_degrade.fields["campaign_name"] == "Acme Launch",
+       "the retry still succeeds and returns the real parsed fields")
+
+print("\n-- the exact request sent to the model --")
+sent = _client.requests[0]
+expect(sent["messages"][0]["role"] == "system" and
+       "Never invent a value" in sent["messages"][0]["content"],
+       "the anti-hallucination system prompt is what actually gets sent")
+expect(sent["messages"][1] == {"role": "user", "content": "(pasted brief text)"},
+       "the pasted text goes through completely unmodified, as the user turn")
+expect(sent.get("response_format") == {"type": "json_object"},
+       "JSON mode is requested, not hoped for from prompting alone")
+expect("tools" not in sent, "this is a plain completion -- no TOOL_SCHEMAS involved")
+
+print("\n-- forbidden keys can never reach the form, even if the model sends them --")
+_bad_reply = json.dumps({
+    "campaign_name": "X", "source_files": "C:\\Users\\me\\video.mp4",
+    "campaign_id": "not-for-you-to-pick",
+})
+_router2, _ = _extraction_router(_bad_reply)
+_result2 = llm_client.extract_brief_fields("text", router=_router2)
+expect("source_files" not in _result2.fields and "campaign_id" not in _result2.fields,
+       "source_files/campaign_id are structurally absent from the output, "
+       "not merely empty -- the model has no filesystem access and must "
+       "never be trusted to propose a path")
+expect(set(_result2.fields) == set(llm_client.EXTRACTION_KEYS),
+       "the field set is exactly the declared schema, nothing more")
+
+print("\n-- a partial response still fills in every key, none missing --")
+_router3, _ = _extraction_router(json.dumps({"campaign_name": "Only This"}))
+_result3 = llm_client.extract_brief_fields("text", router=_router3)
+expect(_result3.fields["campaign_name"] == "Only This", "the one field present round-trips")
+expect(_result3.fields["hashtags"] == "" and _result3.fields["duration"] == "",
+       "every undeclared key defaults to empty rather than raising or vanishing")
+
+print("\n-- empty or oversized paste never reaches a provider at all --")
+try:
+    llm_client.extract_brief_fields("", router=ProviderRouter([ALL_PROVIDERS[1]], {}))
+    expect(False, "empty paste should have raised")
+except llm_client.InvalidRequest as exc:
+    expect("nothing to extract" in str(exc), f"clear reason given ({exc})")
+try:
+    llm_client.extract_brief_fields("   \n  ", router=ProviderRouter([ALL_PROVIDERS[1]], {}))
+    expect(False, "whitespace-only paste should have raised")
+except llm_client.InvalidRequest:
+    expect(True, "whitespace-only is treated the same as empty")
+_huge = "x" * (llm_client._EXTRACTION_MAX_CHARS + 1)
+_client_should_not_be_called = FakeClient([FakeResponse(FakeMessage(content="{}"))])
+_router4 = ProviderRouter([ALL_PROVIDERS[1]], {"groq": _client_should_not_be_called},
+                           discover_models=False)
+try:
+    llm_client.extract_brief_fields(_huge, router=_router4)
+    expect(False, "oversized paste should have raised")
+except llm_client.InvalidRequest as exc:
+    expect("characters" in str(exc), f"the limit is stated ({exc})")
+expect(_client_should_not_be_called.requests == [],
+       "an oversized paste is refused BEFORE spending a real request on it")
+
+print("\n-- a model that does not return usable JSON fails honestly, not silently --")
+for _bad_content, _why in [
+    ("not json at all", "not JSON"),
+    ("[1, 2, 3]", "valid JSON but not an object"),
+    ("", "empty content"),
+]:
+    _rb, _ = _extraction_router(_bad_content)
+    try:
+        llm_client.extract_brief_fields("text", router=_rb)
+        expect(False, f"should have raised for {_why!r}")
+    except llm_client.UpstreamFailure as exc:
+        expect("Nothing was pre-filled" in str(exc) or "usable structured" in str(exc),
+               f"honest about what happened for {_why} ({exc})")
+
+print("\n-- a real provider failure (e.g. chain exhaustion) is not hidden or re-labelled --")
+# QuotaClient (defined above, already exercised against the real chat loop)
+# raises with a real status_code=429, which is what is_quota_error() actually
+# inspects -- a bare RuntimeError with "429" in its message text does not
+# classify as a quota error at all, and a first version of this test using one
+# proved that by raising UpstreamFailure instead of ProviderChainExhausted.
+_router5 = ProviderRouter([ALL_PROVIDERS[1]], {"groq": QuotaClient([])}, discover_models=False)
+try:
+    llm_client.extract_brief_fields("text", router=_router5)
+    expect(False, "should have raised when every tier is exhausted")
+except llm_client.ProviderChainExhausted:
+    expect(True, "the router's own, already-tested exhaustion error propagates "
+                 "as itself -- not wrapped, not disguised as something else")
+
+print("\n-- a non-primary tier answering is flagged, not silent --")
+# A ONE-tier chain can never demonstrate this: its single provider IS
+# chain[0] by definition, so it would report as primary regardless of which
+# tier it is. Needs a real two-tier chain where the first genuinely fails.
+_router6 = ProviderRouter(
+    [ALL_PROVIDERS[1], ALL_PROVIDERS[2]],
+    {"groq": QuotaClient([]),
+     "openrouter": FakeClient([FakeResponse(FakeMessage(content=_FULL_REPLY))])},
+    discover_models=False,
+)
+_result6 = llm_client.extract_brief_fields("text", router=_router6)
+expect(_result6.provider_label == "OpenRouter",
+       "Groq (chain[0]) was exhausted, so OpenRouter is who actually answered")
+expect(_result6.provider_fallback is True,
+       "OpenRouter answering when it is not chain[0] is correctly seen as a fallback")
+expect("fallback provider" in _result6.notice and _result6.provider_label in _result6.notice,
+       f"the notice names which tier actually answered ({_result6.notice!r})")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")

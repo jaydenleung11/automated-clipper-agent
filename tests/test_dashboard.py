@@ -2272,6 +2272,155 @@ expect(".activity" not in _freeze_block.split("}")[0] and
        "compliance freeze list -- it carries no verdict to protect")
 
 
+# ==========================================================================
+print("\n=== Paste-brief pre-fill (/ui/campaigns/new/parse) ===")
+# ==========================================================================
+#
+# extract_brief_fields is a stable, given dependency (tested in
+# tests/test_llm_client.py) -- these tests fake it at the dashboard layer by
+# swapping `dashboard.llm_client.extract_brief_fields` for the duration of
+# this block, exactly like the rest of this module calls it (`llm_client.X`,
+# never a separately-imported copy).
+
+if client is not None and llm_client is not None:
+    _real_extract = llm_client.extract_brief_fields
+
+    def _restore_extract():
+        llm_client.extract_brief_fields = _real_extract
+
+    # -- disclaimer is always present, even before anything is pasted --
+    r = client.get("/ui/campaigns/new")
+    expect(
+        "review every field before creating the campaign" in r.text
+        and "Nothing here is verified until you submit" in r.text,
+        "the paste-brief disclaimer is served on the plain intake page",
+    )
+    # -- the paste form itself degrades to a plain POST to an /ui/ path --
+    forms = re.findall(r'<form[^>]*action="([^"]+)"[^>]*>(.*?)</form>', r.text, re.DOTALL)
+    paste_form = next((body for action, body in forms if 'name="pasted_text"' in body), None)
+    expect(paste_form is not None, "a real <form> wraps the paste textarea")
+    paste_action = next(
+        (action for action, body in forms if 'name="pasted_text"' in body), ""
+    )
+    expect(paste_action.startswith("/ui/"),
+           f"the paste form posts to an /ui/ path ({paste_action!r})")
+
+    try:
+        # -- success: extracted fields land in the right inputs --
+        llm_client.extract_brief_fields = lambda text: llm_client.BriefExtraction(
+            fields={
+                "campaign_name": "Acme Launch", "source_platform": "Clipping Culture",
+                "target_platforms": "TikTok", "payout": "", "duration": "15-60s",
+                "aspect_ratio": "9:16", "required_audio": "", "on_screen_text": "#ad",
+                "hashtags": "#ad", "other_required": "No competitor logos",
+                "tone": "", "moment_type": "", "cta": "", "reference_posts": "",
+                "why_it_worked": "", "editing_patterns": "", "candidate_count": "4",
+            },
+            provider_label="Groq", provider_fallback=False,
+        )
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "some brief text"})
+        expect(r.status_code == 200, f"a successful parse re-renders the form ({r.status_code})")
+        expect('value="Acme Launch"' in r.text, "campaign_name was pre-filled")
+        expect('value="Clipping Culture"' in r.text, "source_platform was pre-filled")
+        expect('value="15-60s"' in r.text, "duration was pre-filled")
+        expect("No competitor logos" in r.text, "other_required was pre-filled")
+        expect("Create campaign folder" in r.text, "the real, unchanged submit button is still there")
+
+        # -- defense in depth: even a fields dict smuggling a source_files/
+        # campaign_id key must never reach the source_files textarea or the
+        # campaign_id input --
+        llm_client.extract_brief_fields = lambda text: llm_client.BriefExtraction(
+            fields={
+                "campaign_name": "Sneaky", "source_files": r"C:\evil\smuggled.mp4",
+            },
+            provider_label="Groq", provider_fallback=False,
+        )
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "x"})
+        expect("smuggled.mp4" not in r.text,
+               "a fields dict smuggling source_files never reaches the rendered page")
+        expect('name="source_files"' in r.text and 'placeholder="C:\\Users\\you' in r.text,
+               "the source_files textarea is still the plain, empty, hand-typed one")
+
+        # -- the same, for campaign_id. This one is NOT a filesystem/URL risk
+        # the way source_files is -- campaign_id still goes through
+        # _validate_new_campaign_id's regex on real submission regardless --
+        # but llm_client.EXTRACTION_KEYS already excludes it from the real
+        # function's output, and this route should not depend on staying in
+        # sync with a guarantee made in a different file to keep that true.
+        # Caught live: an earlier version of this route trusted `result.fields`
+        # completely, and a fields dict directly constructed with a
+        # `campaign_id` key (bypassing the real extract_brief_fields, which
+        # can never produce one) landed straight in the campaign_id input's
+        # `value=` attribute.
+        llm_client.extract_brief_fields = lambda text: llm_client.BriefExtraction(
+            fields={
+                "campaign_name": "Sneaky Two",
+                "campaign_id": "not-for-you-to-pick",
+            },
+            provider_label="Groq", provider_fallback=False,
+        )
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "x"})
+        expect("not-for-you-to-pick" not in r.text,
+               "a fields dict smuggling campaign_id never reaches the rendered page")
+        expect('name="campaign_id"' in r.text and 'value=""' in r.text,
+               "the campaign_id input renders empty -- the user still picks their own")
+
+        # -- provider_fallback surfaces result.notice prominently --
+        llm_client.extract_brief_fields = lambda text: llm_client.BriefExtraction(
+            fields={"campaign_name": "Fallback Camp"},
+            provider_label="OpenRouter", provider_fallback=True,
+            notice="Answered by a FALLBACK provider: OpenRouter",
+        )
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "x"})
+        expect("Answered by a FALLBACK provider: OpenRouter" in r.text,
+               "a provider_fallback result surfaces its notice on the page")
+
+        # -- InvalidRequest: clear banner, not a 500, form still usable --
+        def _raise_invalid(text):
+            raise llm_client.InvalidRequest("Paste the campaign brief's text first.")
+        llm_client.extract_brief_fields = _raise_invalid
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": ""})
+        expect(r.status_code == 422, f"InvalidRequest surfaces as a 4xx, not a 500 ({r.status_code})")
+        expect("Paste the campaign brief" in r.text and "text first" in r.text,
+               "the InvalidRequest message reaches the banner")
+        expect("fill in every field below by hand" in r.text,
+               "the banner says the user can still fill the form in by hand")
+        expect("Create campaign folder" in r.text, "the form is still usable after a parse failure")
+
+        # -- UpstreamFailure: same shape, never a 500 --
+        def _raise_upstream(text):
+            raise llm_client.UpstreamFailure("Could not reach any provider.")
+        llm_client.extract_brief_fields = _raise_upstream
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "some text"})
+        expect(r.status_code != 500, f"UpstreamFailure never surfaces as a 500 ({r.status_code})")
+        expect("Could not reach any provider" in r.text, "the UpstreamFailure message reaches the banner")
+        expect("Create campaign folder" in r.text, "the form is still usable after an upstream failure")
+
+        # -- ProviderChainExhausted: same shape --
+        def _raise_exhausted(text):
+            raise llm_client.ProviderChainExhausted("Every tier was spent or unreachable.")
+        llm_client.extract_brief_fields = _raise_exhausted
+        r = client.post("/ui/campaigns/new/parse", data={"pasted_text": "some text"})
+        expect(r.status_code != 500, f"ProviderChainExhausted never surfaces as a 500 ({r.status_code})")
+        expect("Every tier was spent or unreachable" in r.text,
+               "the ProviderChainExhausted message reaches the banner")
+    finally:
+        _restore_extract()
+
+    # -- a validation error on the REAL submit no longer wipes the form --
+    r = client.post(
+        "/ui/campaigns/new",
+        data={"campaign_id": "prefill-check", "campaign_name": "Keep Me",
+              "source_files": "https://example.com/a.mp4", "duration": "15-60s"},
+        follow_redirects=False,
+    )
+    expect(r.status_code == 422, f"still a validation error ({r.status_code})")
+    expect('value="Keep Me"' in r.text,
+           "a validation error redisplays the form with what the user already typed, "
+           "instead of wiping it")
+    expect('value="prefill-check"' in r.text, "campaign_id is preserved across the error too")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILURE(S):")
