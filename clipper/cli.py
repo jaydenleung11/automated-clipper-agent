@@ -39,6 +39,7 @@ from .report import read_candidates_json, write_candidates_json, write_run_repor
 from .requirements_config import load_global_requirements
 from .signals import analyze_source
 from .source_captions import detect_burned_captions
+from .transcript_terms import check_transcript_terms, transcript_texts
 from .signals_cache import save_signals
 from .style import build_style_profile
 
@@ -190,6 +191,16 @@ def _analyze_all(
                 warn(f"    {band.warning()}")
         except Exception as exc:  # noqa: BLE001
             info(f"    note: burned-caption check skipped ({exc})")
+
+        # Advisory: ASR gets proper nouns wrong, and in clipping work the proper
+        # nouns are the point. A misheard brand goes into the burned captions
+        # AND the suggested post caption. Same swallow-everything rule.
+        try:
+            terms = check_transcript_terms(brief, transcript_texts(signals))
+            if terms.warning():
+                warn(f"    {terms.warning()}")
+        except Exception as exc:  # noqa: BLE001
+            info(f"    note: transcript term check skipped ({exc})")
 
     return signal_sets, media_infos, failures
 

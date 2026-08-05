@@ -28,6 +28,10 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `clipper/dashboard.py` — the `/ui` router: campaign list, workspace, compare view
 - `clipper/webui/` — `templates/` (`string.Template`, not Jinja) + `static/`
 - `clipper/polish.py` — the Higgsfield manifest hand-off (built, parked on credits)
+- `clipper/transcript_terms.py` — warns when ASR appears to have MISHEARD a
+  REQUIRED term (brand names above all). Advisory; `TermCheck` has no blocking
+  flag. Compares required on-screen text and mentions only — see the module
+  docstring for why hashtags are excluded and what it still misses
 - `clipper/source_captions.py` — warns when the SOURCE already has burned-in
   subtitles and we are about to burn our own on top. Advisory by construction:
   `CaptionBand` has no blocking flag, because a brief may legitimately REQUIRE
@@ -54,12 +58,14 @@ lower-level function, so renderer claims are threaded in correctly.
 1. **Render stage** (`clipper/tools.py` etc.) — DONE. Plain Python/ffmpeg pipeline, no
    agent/MCP dependency. This is the source of truth for meeting hard REQUIRED brief
    elements exactly.
-2. **`llm_client.py` + `/chat/{campaign_id}` endpoint** — IN PROGRESS. Now a
-   **provider fallback chain**, not a single provider (see "LLM provider fallback
-   chain" below for the full spec). `.gitignore` with `.env` created BEFORE the
-   `.env` file exists — this is DONE, see Known gaps below.
-3. **FastAPI + SQLite backend / web dashboard** — not yet built. Campaign intake,
-   review UI, dashboard, chat sidebar.
+2. **`llm_client.py` + `/chat/{campaign_id}` endpoint** — DONE. A **provider
+   fallback chain**, not a single provider (see "LLM provider fallback chain"
+   below for the full spec). `.gitignore` with `.env` created BEFORE the `.env`
+   file exists — also done.
+3. **FastAPI backend / web dashboard** — DONE. Campaign intake, review UI,
+   compare view, chat workspace, all under `/ui`. **SQLite is NOT built and is
+   deferred by decision** — see Known gaps for why per-campaign SQLite would be
+   a JSON file with extra steps.
 4. **Higgsfield MCP polish step** — optional, only usable when Claude Code (agent
    session) is actively running. A standalone script/server process CANNOT call MCP
    tools directly — this is an architectural constraint, not a bug to fix. Design is a
@@ -373,23 +379,32 @@ for them as a request to revisit the reasoning first — not as a to-do.
   (`recorded_clips/`, gitignored). Intake, URL refusal, brief parsing, folder
   creation, render, compliance and the dashboard all behaved. Both were 360x640
   Shorts, which is where the two gaps below come from.
-- **ASR errors reach the burned pixels, including brand names — NOT protected,
-  standing gap.** faster-whisper transcribed "Callaway" as "Holloway" and burned
-  it into the frame directly beneath a correctly-spelled required on-screen text
-  "CALLAWAY EDGE". Also "free wood" for "three wood". For a compliance tool this
-  is worse than an ordinary transcription slip: brand names are exactly what
-  campaigns mandate, and the suggested post caption is drawn from the same
-  transcript. Nothing currently cross-checks the transcript against the brief's
-  own required text, hashtags or mentions — an obvious future guard, since the
-  brief already names the strings that matter. Not started on purpose.
-- **The sharpness gate may be measuring captions, not footage — UNTESTED
-  hypothesis, standing gap.** A 360x640 source upscaled 3x to 1080x1920 scored
-  391.9 median Laplacian variance against a threshold of 60. Burned-in text has
-  hard high-contrast edges that inflate variance, so the gate may be reporting
-  on the subtitles rather than the picture, and would then never flag a soft
-  upscale. Verify before trusting `check_blur` on low-resolution sources.
-  Nothing has been changed on the strength of this — it is a suspicion, not a
-  finding.
+- **ASR mishearing of REQUIRED terms: now WARNED (`transcript_terms.py`).**
+  faster-whisper transcribed "Callaway" as "Holloway" and burned it into the
+  frame beneath a correctly-spelled required "CALLAWAY EDGE"; the same
+  transcript feeds the suggested post caption. The check compares the brief's
+  REQUIRED on-screen text and mentions against the transcript and flags
+  near-misses. **Hashtags are excluded on purpose** — `#webdesign` matched the
+  spoken "website" at 0.625, the *identical* score to the real mishearing, so
+  similarity alone cannot separate the two and no threshold fixes it; the
+  discriminator is which brief field the term came from. Absence is never
+  flagged: required on-screen text often is not spoken, and warning on that
+  would fire on most campaigns. Remaining gaps, stated in the module docstring:
+  single tokens only, so `@DannyGrubs` vs spoken "Danny Grebs" is missed; and
+  terms appearing only as a hashtag are unprotected. Thresholds are calibrated
+  on two clips — thin.
+- **The sharpness gate WAS measuring our own captions — CONFIRMED and fixed.**
+  Not a hypothesis any more. On a real render the full frame scored 391 (PASS),
+  and cutting the caption band out dropped the same clip to **35.4** — below the
+  threshold of 60. The caption band scored 543 and 3080 on the two test clips
+  while everything above it scored 2.5–34: the gate was reading text this tool
+  had just drawn, so any soft clip passed as long as captions were burned, which
+  is nearly always. `check_blur` now measures 10–55% of frame height, avoiding
+  both the low caption band and the high required-text band. Verified to
+  discriminate: the real sources score 589 and 480 at native resolution against
+  29 and 11 for our 3x-upscaled renders, so threshold 60 sits cleanly between.
+  Both real clips now correctly report soft — they are 360x640 stretched to
+  1080x1920, and genuinely are.
 
 ### Blocked on the user, not on the tool
 

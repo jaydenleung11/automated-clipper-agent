@@ -101,11 +101,31 @@ class QualityReport:
 # --------------------------------------------------------------------------
 
 
+# The slice of frame height this check measures. It exists because we burn our
+# OWN text into these clips, and text has hard high-contrast edges that dominate
+# a variance-of-Laplacian reading -- so measuring the whole frame measured our
+# captions, not the footage.
+#
+# Measured on two real clips: the caption band (60-90% of height) scored 543 and
+# 3080, while everything above it scored 2.5-34. Full-frame came out at 391 and
+# 465, comfortably "sharp", when cutting the text out dropped the same clips to
+# 29 and 11. Both were 360x640 sources upscaled 3x, and both are genuinely soft;
+# the gate passed them purely on the strength of the subtitles we had just drawn.
+#
+# 10-55% avoids both bands we draw in: required text sits high, captions sit low.
+_FOOTAGE_TOP_FRAC = 0.10
+_FOOTAGE_BOTTOM_FRAC = 0.55
+
+
 def check_blur(path: Path, info: MediaInfo, samples: int = _FRAME_SAMPLES) -> Check:
     """Variance of the Laplacian across evenly spaced frames.
 
     Low variance means few sharp edges, which is what blur looks like
     numerically. Uses OpenCV, which ships with the `scenedetect` dependency.
+
+    Measures a horizontal slice of FOOTAGE rather than the whole frame -- see
+    _FOOTAGE_TOP_FRAC. Measuring text this tool burned in itself says nothing
+    about the source, and reliably said "sharp" about clips that were not.
     """
     if not info.has_video:
         return Check("visual sharpness", None, "source has no video stream")
@@ -141,7 +161,11 @@ def check_blur(path: Path, info: MediaInfo, samples: int = _FRAME_SAMPLES) -> Ch
             if not ok or frame is None:
                 continue
             grey = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            variances.append(float(cv2.Laplacian(grey, cv2.CV_64F).var()))
+            h = grey.shape[0]
+            top = int(h * _FOOTAGE_TOP_FRAC)
+            bottom = int(h * _FOOTAGE_BOTTOM_FRAC)
+            footage = grey[top:bottom] if bottom - top >= 8 else grey
+            variances.append(float(cv2.Laplacian(footage, cv2.CV_64F).var()))
     finally:
         cap.release()
 
@@ -151,11 +175,18 @@ def check_blur(path: Path, info: MediaInfo, samples: int = _FRAME_SAMPLES) -> Ch
     median = float(sorted(variances)[len(variances) // 2])
     passed = median >= BLUR_VARIANCE_THRESHOLD
     detail = (
-        f"median Laplacian variance {median:.1f} across {len(variances)} frames "
+        f"median Laplacian variance {median:.1f} across {len(variances)} frames, "
+        f"measured on footage only ({int(_FOOTAGE_TOP_FRAC * 100)}-"
+        f"{int(_FOOTAGE_BOTTOM_FRAC * 100)}% of height, excluding burned-in text) "
         f"(threshold {BLUR_VARIANCE_THRESHOLD:.0f})"
     )
     if not passed:
-        detail += " -- looks soft or blurry; check before submitting"
+        detail += (
+            " -- looks soft or blurry; check before submitting. A common cause "
+            "is a low-resolution source upscaled to the output size: a 360x640 "
+            "phone clip stretched to 1080x1920 is genuinely soft no matter how "
+            "clean the original looked at its own size."
+        )
     return Check("visual sharpness", passed, detail, value=median)
 
 

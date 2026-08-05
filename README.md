@@ -46,15 +46,14 @@ Known gaps, stated plainly rather than buried:
 `campaigns/_example_filled_brief/` holds a filled-in `brief.md` for reference
 (underscore prefix means `run-all` skips it).
 
-Output per campaign is now `output/clips/candidate_NN.mp4` plus a
+Output per campaign is `output/clips/candidate_NN.mp4` plus a
 `candidate_NN_README.md` beside each one, and a `candidates.md` run report.
+`candidate_01` is the highest-scoring clip; the report lists candidates in
+timeline order, so it will not always be first.
 
-Verified end to end against ffmpeg 8.1.2 on a generated 1920x1080 source:
-correct 1080x1920 output, duration inside the brief window, required on-screen
-text burned in and legible, and all four quality checks running.
-
-`campaigns/_example_filled_brief/` holds a filled-in `brief.md` for reference
-(underscore prefix means `run-all` skips it).
+Verified end to end against ffmpeg 8.1.2, including two real downloaded Shorts
+run through the intake form: correct 1080x1920 output, duration inside the brief
+window, required on-screen text burned in, and all four quality checks running.
 
 ## Install
 
@@ -326,6 +325,7 @@ python tests/test_tools.py
 python tests/test_llm_client.py     # provider chain, tool dispatch, the chat contract
 python tests/test_dashboard.py      # the UI's honesty properties; needs `node` on PATH
 python tests/test_source_captions.py  # burned-caption detection on the source
+python tests/test_transcript_terms.py  # ASR mishearing REQUIRED brand terms
 ```
 
 Standalone scripts with a hand-rolled `expect()`, asserting via exit code —
