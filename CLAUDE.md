@@ -340,6 +340,42 @@ list is static per process, and `tests/test_dashboard.py` vets every fetch
 target in `app.js` by source text. `GET /chat/models` is declared BEFORE
 `/chat/{campaign_id}` or "models" parses as a campaign id.
 
+## Live turn narration (`POST /chat/{id}/stream`)
+
+Sits BESIDE the frozen `/chat/{campaign_id}`, never instead of it. The final
+`done` frame carries a byte-identical `to_dict()` payload, so a client ignoring
+every progress frame sees exactly what the blocking endpoint returns.
+
+`ChatEngine(on_event=...)` emits `thinking` / `tool_start` / `tool_done` /
+`checking` as they happen. `run_chat_turn` is blocking and holds the campaign
+lock, so it runs on a worker thread and its events pump through a queue.
+
+Three rules, all load-bearing:
+
+- **A listener can never fail a turn.** `_emit` swallows everything a listener
+  raises — a disconnected browser must not abort an ffmpeg render already
+  running, nor cost the user the verdict for a clip mutated on disk right now.
+  Disconnecting does not cancel the turn; only the narration stops being read.
+- **Progress frames carry NO verdicts.** No status, no pill, no compliance
+  text. `tool_done.ran` means "the tool executed", never "the clip passed".
+  `renderTurnBody` stays the single verdict renderer, called once, on `done`.
+  A progress line saying "passed" would be a second unpoliced verdict path.
+- **No invented thinking.** A `thinking` line says the model is being called
+  and nothing about what it is thinking. Most tiers return no reasoning
+  content; drawing a plausible thought process would be the same overclaim the
+  compliance panel exists to refuse.
+
+The client uses the streaming **fetch body reader**, not the browser's built-in
+server-sent-events client — that one is GET-only (this is POST) and is banned
+by name in `app.js` by the escape-hatch guard, so that every way out of the
+machine goes through the one fetch the target guard checks. Note that guard is
+a plain substring scan of the file: *mentioning* the banned name in a comment
+fails the build, which is why the comment there talks around it.
+
+The old `playActivity` replay is kept as the fallback for a whole response. The
+log is no longer deleted when it finishes — it was removed after a 1800ms cap,
+which is why it could never actually be read.
+
 ## Deleting a campaign
 
 The campaign list is derived from the filesystem on every request

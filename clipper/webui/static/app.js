@@ -386,6 +386,102 @@ function activitySteps(body) {
   return steps;
 }
 
+/* --- LIVE narration -------------------------------------------------------
+ *
+ * `/chat/{id}/stream` emits a progress frame the moment each thing happens, so
+ * this shows real elapsed work rather than replaying a finished turn. The
+ * replay below is kept as the fallback for a response that arrives whole.
+ *
+ * Same two rules as the replay, and they are the load-bearing ones:
+ *   - No invented thinking. A "thinking" line says the model is being called
+ *     and nothing about what it is thinking; most tiers here return no
+ *     reasoning content at all, and drawing a plausible-looking thought
+ *     process would be exactly the overclaim this project refuses elsewhere.
+ *   - NO VERDICTS. Progress lines never carry a status, a pill, or compliance
+ *     text. `ran` means "the tool executed", never "the clip passed".
+ *     renderTurnBody stays the only verdict renderer, called once, on `done`.
+ */
+function progressLabel(ev) {
+  if (ev.event === "thinking") {
+    return ev.step > 1
+      ? "Thinking (step " + ev.step + ")..."
+      : "Thinking...";
+  }
+  if (ev.event === "tool_start") {
+    return "Running " + ev.tool + (ev.clip_id ? " on " + ev.clip_id : "") + "...";
+  }
+  if (ev.event === "tool_done") {
+    return (ev.ran ? "Ran " : "Could not run ") + ev.tool +
+      (ev.clip_id ? " on " + ev.clip_id : "");
+  }
+  if (ev.event === "checking") {
+    return "Re-rendering and checking " + (ev.clip_id || "the clip") +
+      " against the brief...";
+  }
+  return "";
+}
+
+function liveLog(box, turns) {
+  const log = el("div", "activity");
+  box.appendChild(log);
+  let pending = null;
+  return {
+    push: function (ev) {
+      const text = progressLabel(ev);
+      if (!text) return;
+      // The previous line is settled the moment the next thing starts, so the
+      // list reads as completed steps plus one in flight.
+      if (pending) pending.classList.add("done");
+      pending = el("div", "activity-line", text);
+      log.appendChild(pending);
+      turns.scrollTop = turns.scrollHeight;
+    },
+    finish: function () {
+      if (pending) pending.classList.add("done");
+      // Deliberately NOT removed: the point of the change was that the
+      // narration vanished before it could be read. It stays as a record of
+      // what the turn actually did, above the reply it produced.
+      log.classList.add("activity-final");
+    }
+  };
+}
+
+/* Reads an SSE body through the streaming fetch reader.
+ *
+ * Deliberately NOT the browser's built-in server-sent-events client: that one
+ * is GET-only (this is a POST), and tests/test_dashboard.py bans it here by
+ * name so that every way out of this machine goes through the single fetch the
+ * target guard actually checks. Reading the body of that same fetch keeps the
+ * one-exit property intact. */
+function readEventStream(res, onFrame) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  function pump() {
+    return reader.read().then(function (chunk) {
+      if (chunk.done) return;
+      buffer += decoder.decode(chunk.value, {stream: true});
+      // Frames are separated by a blank line. A partial tail stays in the
+      // buffer until its terminator arrives -- parsing it early would hand
+      // JSON.parse half an object on every chunk boundary.
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      frames.forEach(function (frame) {
+        let name = "message";
+        let data = "";
+        frame.split("\n").forEach(function (line) {
+          if (line.indexOf("event: ") === 0) name = line.slice(7).trim();
+          else if (line.indexOf("data: ") === 0) data += line.slice(6);
+        });
+        if (!data) return;
+        try { onFrame(name, JSON.parse(data)); } catch (e) { /* skip a bad frame */ }
+      });
+      return pump();
+    });
+  }
+  return pump();
+}
+
 function playActivity(box, turns, body) {
   const labels = activitySteps(body);
   if (!labels.length || reducedMotion()) return Promise.resolve();
@@ -487,7 +583,7 @@ function initChat(root) {
     send.disabled = true;
     send.textContent = "Working...";
 
-    fetch("/chat/" + encodeURIComponent(root.dataset.campaignId), {
+    fetch("/chat/" + encodeURIComponent(root.dataset.campaignId) + "/stream", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       // `reset_chat_history`, never the deprecated `reset` alias -- sending the
@@ -502,30 +598,52 @@ function initChat(root) {
         model: (modelBox && modelBox.value) || ""
       })
     }).then(function (res) {
-      return res.json().catch(function () { return null; }).then(function (body) {
-        return {ok: res.ok, status: res.status, body: body};
-      });
-    }).then(function (out) {
       if (resetBox) resetBox.checked = false;
-      if (!out.body) {
-        renderError(root, turns, out.status, {error: {message: "Response was not JSON."}});
-        return;
-      }
-      if (out.ok) {
-        const box = el("div", "turn");
-        turns.appendChild(box);
-        // The activity narration is purely presentational and happens AFTER
-        // the full response is already in hand -- see playActivity's own
-        // comment. renderTurnBody, which draws every real verdict, is
-        // unchanged and still called exactly once, instantly, right after.
-        return playActivity(box, turns, out.body).then(function () {
-          renderTurnBody(box, out.body);
-          turns.scrollTop = turns.scrollHeight;
-          renderProvider(root, out.body);
-          refreshClip(root, out.body.clips_changed || []);
+
+      // A rejected turn (422/404/502...) answers with a plain JSON error, not
+      // a stream, so it is read exactly as it was before streaming existed.
+      const ctype = res.headers.get("content-type") || "";
+      if (!res.ok || ctype.indexOf("text/event-stream") === -1) {
+        return res.json().catch(function () { return null; }).then(function (body) {
+          renderError(root, turns, res.status,
+                      body || {error: {message: "Response was not JSON."}});
         });
       }
-      renderError(root, turns, out.status, out.body);
+
+      const box = el("div", "turn");
+      turns.appendChild(box);
+      const log = liveLog(box, turns);
+      let finalBody = null;
+      let failure = null;
+
+      return readEventStream(res, function (name, data) {
+        if (name === "progress") { log.push(data); return; }
+        if (name === "done") { finalBody = data; return; }
+        if (name === "error") { failure = data; }
+      }).then(function () {
+        log.finish();
+        if (failure) {
+          box.remove();
+          renderError(root, turns, failure.status || 0, failure);
+          return;
+        }
+        if (!finalBody) {
+          // The stream ended without a terminal frame. Say so rather than
+          // leaving a turn that looks finished: edits may well have run, and
+          // their verdicts are the thing that just went missing.
+          renderError(root, turns, 0, {error: {message:
+            "The connection ended before the turn reported its result. Any " +
+            "edits it made are real and are on disk -- reload to see the " +
+            "current state and its compliance check."}});
+          return;
+        }
+        // Unchanged contract: the single verdict renderer, called once, on the
+        // same payload the blocking endpoint returns.
+        renderTurnBody(box, finalBody);
+        turns.scrollTop = turns.scrollHeight;
+        renderProvider(root, finalBody);
+        refreshClip(root, finalBody.clips_changed || []);
+      });
     }).catch(function (exc) {
       renderError(root, turns, 0, {error: {message: String(exc)}});
     }).then(function () {

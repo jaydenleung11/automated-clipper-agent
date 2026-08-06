@@ -2513,12 +2513,15 @@ class ChatEngine:
         max_history_messages: int = MAX_HISTORY_MESSAGES,
         retry_attempts: int = TRANSIENT_RETRY_ATTEMPTS,
         sleep: Optional[Callable[[float], None]] = None,
+        on_event: Optional[Callable[[dict], None]] = None,
     ):
         self.session = session
         self.history = history
         self.max_iterations = max_iterations
         self.max_history_messages = max_history_messages
         self.dispatch = build_dispatch(session)
+        # Progress listener. Optional and purely observational -- see `_emit`.
+        self.on_event = on_event
 
         resolved: list[ProviderConfig] = list(
             PROVIDER_CHAIN if chain is None else chain
@@ -2647,6 +2650,32 @@ class ChatEngine:
             "passed."
         )
 
+    # -- progress events -------------------------------------------------
+
+    def _emit(self, event: str, **data: Any) -> None:
+        """Tell a listener what is happening RIGHT NOW. Best effort, always.
+
+        Purely observational: these events drive a progress display and nothing
+        reads them back. Two rules follow from that, and both matter.
+
+        **A listener can never fail a turn.** Anything it raises is swallowed
+        here -- a disconnected browser mid-render must not abort an ffmpeg
+        render that is already running, and must never cost the user the
+        compliance verdict for a clip that is mutated on disk right now.
+
+        **These are not verdicts and must never carry one.** No status, no
+        pass/fail, no compliance text. `renderTurnBody` stays the single place
+        a verdict is drawn, exactly as it is for the after-the-fact replay. A
+        progress line that said "passed" would be a second, unpoliced renderer
+        for the one thing this project refuses to render twice.
+        """
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"event": event, **data})
+        except Exception:  # noqa: BLE001 - a broken listener is not a failed turn
+            pass
+
     # -- one tool call ---------------------------------------------------
 
     def _execute_tool_call(
@@ -2704,6 +2733,13 @@ class ChatEngine:
                 },
             )
 
+        self._emit(
+            "tool_start",
+            tool=name,
+            clip_id=str(args.get("clip_id", "")),
+            mutating=record.mutating,
+        )
+
         # Every tool in tools.py is wrapped so it converts exceptions into
         # ToolResult(ok=False). Checking `.ok` is therefore mandatory -- a
         # failure never arrives as an exception.
@@ -2724,6 +2760,13 @@ class ChatEngine:
         result.warnings.extend(
             f"{name} ({record.clip_id or '-'}): {w}" for w in tool_result.warnings
         )
+        # `ok` here is "did the tool run", NOT "did the clip pass" -- those are
+        # different questions and only the compliance check answers the second.
+        self._emit(
+            "tool_done", tool=name, clip_id=record.clip_id, ran=bool(tool_result.ok)
+        )
+        if record.mutating:
+            self._emit("checking", tool=name, clip_id=record.clip_id)
 
         payload = tool_result.to_dict()
 
@@ -2888,7 +2931,8 @@ class ChatEngine:
         system = {"role": "system", "content": build_system_prompt(self.session)}
 
         try:
-            for _ in range(self.max_iterations):
+            for _step in range(self.max_iterations):
+                self._emit("thinking", step=_step + 1, model=self.model)
                 response = self._complete([system, *self.history.messages])
                 _accumulate_usage(result.usage, response)
 
@@ -3016,6 +3060,7 @@ def run_chat_turn(
     reset_chat_history: bool = False,
     reset: Optional[bool] = None,
     model: Optional[str] = None,
+    on_event: Optional[Callable[[dict], None]] = None,
 ) -> ChatTurnResult:
     """One user turn, end to end. This is what the endpoint calls.
 
@@ -3056,7 +3101,7 @@ def run_chat_turn(
             history.clear()
             history.load_note = None
         if choice is None:
-            engine = ChatEngine(session, history, client)
+            engine = ChatEngine(session, history, client, on_event=on_event)
         else:
             # The chosen tier leads; the rest of the chain stays behind it, so
             # an explicit pick does not cost the user their fallback.
@@ -3066,6 +3111,7 @@ def run_chat_turn(
                 client,
                 chain=chain_for_choice(choice),
                 model=choice.model,
+                on_event=on_event,
             )
         return engine.run_turn(user_message, campaign_id=campaign_id)
 

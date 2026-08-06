@@ -228,11 +228,15 @@ Other endpoints
 
 from __future__ import annotations
 
+import asyncio
+import json
+import queue
+import threading
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import llm_client
 from .llm_client import (
@@ -338,6 +342,98 @@ def health() -> dict:
         ],
         "configured_providers": configured_providers(),
     }
+
+
+@app.post("/chat/{campaign_id}/stream")
+async def chat_stream(campaign_id: str, request: Request) -> Any:
+    """The same turn as POST /chat/{campaign_id}, narrated while it happens.
+
+    Exists BESIDE the frozen contract, never instead of it. The final `done`
+    frame carries a byte-identical `ChatTurnResult.to_dict()` payload, so a
+    client that ignores every progress frame sees exactly what the blocking
+    endpoint returns. Nothing about the JSON contract changes.
+
+    Progress frames are OBSERVATIONAL. They carry which tool is running on
+    which clip -- never a status, a verdict, or compliance text. The verdict
+    still arrives once, in the `done` frame, and the client still renders it
+    through the single renderer. A progress line claiming "passed" would be a
+    second, unpoliced verdict path, which is the one thing this project keeps
+    refusing to build.
+
+    `run_chat_turn` is blocking and holds a per-campaign lock, so it runs on a
+    worker thread and its events are pumped through a queue. A client that
+    disconnects mid-turn does NOT cancel it: an ffmpeg render may already be
+    running and its compliance verdict must still be written to disk. The turn
+    finishes; only the narration stops being read.
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _error(400, "bad_json", "Request body must be valid JSON.")
+    if not isinstance(body, dict):
+        return _error(422, "invalid_request", "Request body must be a JSON object.")
+
+    message = body.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return _error(
+            422, "invalid_request", "'message' is required and must be a non-empty string."
+        )
+    reset_chat_history = body.get("reset_chat_history", False)
+    if not isinstance(reset_chat_history, bool):
+        return _error(422, "invalid_request", "'reset_chat_history' must be a boolean.")
+    selected_model = body.get("model", None)
+    if selected_model is not None and not isinstance(selected_model, str):
+        return _error(
+            422, "invalid_request", "'model' must be a string key from /chat/models."
+        )
+
+    events: "queue.Queue[tuple]" = queue.Queue()
+    _SENTINEL = object()
+
+    def work() -> None:
+        try:
+            result = run_chat_turn(
+                campaign_id,
+                message,
+                campaigns_dir=DEFAULT_CAMPAIGNS_DIR,
+                reset_chat_history=reset_chat_history,
+                model=selected_model,
+                on_event=lambda ev: events.put(("progress", ev)),
+            )
+            events.put(("done", redact_payload(result.to_dict())))
+        except ChatError as exc:
+            events.put((
+                "error",
+                {"error": {"code": exc.code, "message": str(exc)},
+                 "status": exc.status_code},
+            ))
+        except Exception as exc:  # noqa: BLE001 - never leak a traceback
+            events.put((
+                "error",
+                {"error": {"code": "internal_error",
+                           "message": f"Unexpected {type(exc).__name__}: {exc}"},
+                 "status": 500},
+            ))
+        finally:
+            events.put((_SENTINEL, None))
+
+    threading.Thread(target=work, daemon=True, name=f"chat-{campaign_id}").start()
+
+    async def frames():
+        while True:
+            kind, data = await asyncio.to_thread(events.get)
+            if kind is _SENTINEL:
+                return
+            yield f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+
+    return StreamingResponse(
+        frames(),
+        media_type="text/event-stream",
+        # No-store matches the rest of this server; `X-Accel-Buffering` stops a
+        # reverse proxy holding frames back, which would silently turn a live
+        # narration into the after-the-fact replay it replaces.
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/chat/models")
