@@ -450,6 +450,28 @@ function initChat(root) {
   // else in this codebase, and nothing behind this endpoint can delete one.
   const resetBox = root.querySelector("#chat-reset-history");
   const send = root.querySelector("#chat-send");
+  const modelBox = root.querySelector("#chat-model");
+
+  // The picked model persists across page loads, because "who answers" is a
+  // standing preference, not a per-turn one -- re-choosing it on every reload
+  // is exactly how someone ends up on a model they did not mean to use.
+  // Restored only if the option still EXISTS and is not disabled: the list is
+  // built from the live provider chain, so a stored key can name a tier that
+  // has since been parked or had its key removed. Falling back to Automatic is
+  // safe; silently sending a dead key would 422 every turn.
+  if (modelBox) {
+    let saved = null;
+    try { saved = window.localStorage.getItem("clipper.chatModel"); } catch (e) {}
+    if (saved) {
+      const match = modelBox.querySelector('option[value="' + saved + '"]');
+      if (match && !match.disabled) modelBox.value = saved;
+    }
+    modelBox.addEventListener("change", function () {
+      try {
+        window.localStorage.setItem("clipper.chatModel", modelBox.value);
+      } catch (e) {}
+    });
+  }
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -471,9 +493,13 @@ function initChat(root) {
       // `reset_chat_history`, never the deprecated `reset` alias -- sending the
       // old name still works but puts a DEPRECATED REQUEST FIELD line into
       // warnings[] on every single turn, which this UI then renders at the user.
+      // `model` carries a KEY from the server-rendered allow-list, never a
+      // model id typed by anyone. "" means "use the configured chain", which is
+      // also what the field means when omitted.
       body: JSON.stringify({
         message: message,
-        reset_chat_history: !!(resetBox && resetBox.checked)
+        reset_chat_history: !!(resetBox && resetBox.checked),
+        model: (modelBox && modelBox.value) || ""
       })
     }).then(function (res) {
       return res.json().catch(function () { return null; }).then(function (body) {

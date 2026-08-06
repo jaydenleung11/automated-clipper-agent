@@ -13,7 +13,7 @@ from clipper.models import (
     AspectRatio, Brief, Candidate, DurationRange, RequiredElements, Segment,
     TranscriptSegment,
 )
-from clipper.media import MediaInfo
+from clipper.media import MediaInfo, _strip_context_pointers
 from clipper.render import target_dimensions, build_video_filter
 from clipper.captions import (
     CaptionStyle, Cue, build_ass, cues_from_transcript, wrap_caption,
@@ -225,6 +225,38 @@ expect(r.compliant, "MANUAL items are not violations, but stay unticked")
 
 r = check_compliance(make_brief(), tmp / "missing.mp4", info=None)
 expect(not r.compliant, "missing file fails without needing ffmpeg")
+
+print("\n=== ffmpeg stderr is deterministic ===")
+# ffmpeg tags log lines with the address of the context that emitted them.
+# That address changes every process, so the SAME failure used to render as
+# different bytes on every page load -- and the dashboard shows this text, so
+# a full page load and a fragment swap of one broken clip disagreed
+# byte-for-byte. Stripped at the source in media.run().
+_a = "[mov,mp4,m4a,3gp,3g2,mj2 @ 000001c42c1ff780] moov atom not found"
+_b = "[mov,mp4,m4a,3gp,3g2,mj2 @ 000002242efaf680] moov atom not found"
+expect(
+    _strip_context_pointers(_a) == _strip_context_pointers(_b),
+    "two runs of the same failure produce identical text once the per-process "
+    "context pointer is stripped",
+)
+expect(
+    _strip_context_pointers(_a) == "[mov,mp4,m4a,3gp,3g2,mj2] moov atom not found",
+    "the demuxer tag and the message survive -- only the pointer goes",
+)
+expect(
+    _strip_context_pointers("[libx264 @ 0x7f8e2c00a200] using SAR=1/1")
+    == "[libx264] using SAR=1/1",
+    "the 0x-prefixed spelling (non-Windows ffmpeg builds) is stripped too",
+)
+for _keep in (
+    "Duration: 00:00:10.01, start: 0.000000, bitrate: 2500 kb/s",
+    "frame=  240 fps= 30 q=28.0 size=    1024kB time=00:00:08.00",
+    "no pointer here at all",
+):
+    expect(
+        _strip_context_pointers(_keep) == _keep,
+        f"ordinary ffmpeg output is left alone ({_keep[:32]!r})",
+    )
 
 print("\n" + "=" * 60)
 if fails:

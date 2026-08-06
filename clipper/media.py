@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -49,6 +50,26 @@ def require_ffmpeg() -> tuple[str, str]:
     return ff, fp  # type: ignore[return-value]
 
 
+# ffmpeg tags each log line with the address of the internal context that
+# emitted it: `[mov,mp4,m4a,3gp,3g2,mj2 @ 000001c42c1ff780] moov atom not
+# found`. The address is a raw pointer -- it changes every process, carries no
+# diagnostic value, and the useful part (which demuxer complained) is the tag
+# beside it, which is kept.
+#
+# It is dropped because it made the SAME failure render as different bytes on
+# every page load. The dashboard shows this text, so a fragment swap and a full
+# page load of one broken clip disagreed byte-for-byte, which is what
+# `tests/test_dashboard.py` compares to prove the two paths cannot drift. That
+# check is worth keeping strict, so the nondeterminism is removed at the source
+# rather than masked in the assertion.
+_CONTEXT_POINTER_RE = re.compile(r" @ 0x[0-9a-fA-F]+| @ [0-9a-fA-F]{8,16}(?=\])")
+
+
+def _strip_context_pointers(text: str) -> str:
+    """Drop ffmpeg's per-process context addresses from log output."""
+    return _CONTEXT_POINTER_RE.sub("", text)
+
+
 def run(
     cmd: Sequence[str], *, timeout: int = 3600, cwd: Optional[Path] = None
 ) -> subprocess.CompletedProcess:
@@ -75,7 +96,9 @@ def run(
         raise MediaError(f"Timed out after {timeout}s: {' '.join(cmd)}") from exc
 
     if proc.returncode != 0:
-        tail = "\n".join((proc.stderr or "").strip().splitlines()[-20:])
+        tail = "\n".join(
+            _strip_context_pointers((proc.stderr or "").strip()).splitlines()[-20:]
+        )
         raise MediaError(
             f"Command failed (exit {proc.returncode}):\n"
             f"  {' '.join(cmd)}\n"

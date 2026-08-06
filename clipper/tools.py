@@ -63,6 +63,84 @@ _PACING_FACTORS = {
     "much_slower": 1.45,
 }
 
+# Capabilities users genuinely ask for that this tool does not have.
+#
+# This exists because "no tool fits" is the single failure mode that produces
+# the worst behaviour: the model reaches for the nearest mutating tool and
+# performs a real edit nobody asked for. Naming the gap explicitly -- in the
+# system prompt AND in the errors below -- converts that into an honest "not
+# built", which is the same flag-don't-fake rule the compliance guardrail
+# follows.
+#
+# Keep this HONEST. An entry here is a promise that the thing is absent; if one
+# ever gets built, delete its entry in the same change that builds it, or the
+# model will start declining something it could do.
+NOT_BUILT = {
+    "internal jump cuts / removing dead air mid-clip": (
+        "adjust_pacing only moves the out-point. Cutting a chunk out of the "
+        "MIDDLE needs multi-segment assembly, which is not built."
+    ),
+    "speeding up or slowing down playback": (
+        "not built, and deliberately so: it would pitch-shift the audio, which "
+        "a brief may REQUIRE untouched."
+    ),
+    "overlaying a logo or image": (
+        "not built. Burned text is available via update_captions, but image "
+        "and logo overlay is not. If the brief REQUIRES a logo, the user has "
+        "to add it in their own editor before posting."
+    ),
+    "zoom, pan, ken-burns or transitions": (
+        "not built. set_framing chooses crop vs fit for the whole clip; there "
+        "is no keyframed movement and no transition between shots."
+    ),
+    "colour grading, filters, brightness or contrast": "not built.",
+    "muting the clip or removing its audio": (
+        "not built. update_audio switches which track is used; it cannot "
+        "output silence."
+    ),
+    "changing the output aspect ratio": (
+        "not available on purpose -- the aspect ratio is a REQUIRED brief "
+        "element and is not the model's to override. set_framing changes how "
+        "the source is fitted INTO that ratio, never the ratio itself."
+    ),
+    "stitching clips together or adding an outro": (
+        "not built. Each candidate is one continuous window of one source file."
+    ),
+    "posting, uploading, scheduling or submitting": (
+        "never built and never will be -- the human posts everything manually. "
+        "This is a hard project boundary, not a missing feature."
+    ),
+    "downloading footage, music or anything from the internet": (
+        "never built and never will be. Every file must already be in the "
+        "campaign folder, put there by the user."
+    ),
+}
+
+
+def _not_built_lines() -> list[str]:
+    """The NOT_BUILT registry as prompt-ready lines."""
+    return [f"- {ask}: {why}" for ask, why in NOT_BUILT.items()]
+
+
+# Framing modes, as the renderer spells them ("crop"/"pad") plus the words a
+# human or a model actually reaches for. Accepting the synonyms here is not
+# leniency for its own sake: the request that motivated this tool was "part of
+# the text in the ending screen is cut off on the sides", which contains
+# neither literal token.
+_FRAMING_ALIASES = {
+    "crop": "crop",
+    "fill": "crop",
+    "zoom": "crop",
+    "cover": "crop",
+    "pad": "pad",
+    "fit": "pad",
+    "letterbox": "pad",
+    "contain": "pad",
+    "whole_frame": "pad",
+    "full_frame": "pad",
+    "no_crop": "pad",
+}
+
 
 class ToolError(ClipperError):
     """A tool was called with arguments it cannot act on."""
@@ -144,8 +222,10 @@ def _normalize_clip_id(clip_id: Any) -> str:
     match = re.search(r"(\d+)\s*$", text)
     if not match:
         raise ToolError(
-            f"Could not read a clip number from {clip_id!r}. "
-            f"Use an id like 'candidate_01'."
+            f"Could not read a clip number from {clip_id!r}. Ids look like "
+            f"'candidate_01'.\n"
+            f"  -> Call list_alternate_moments to see the real ids in this "
+            f"campaign rather than guessing one."
         )
     return f"candidate_{int(match.group(1)):02d}"
 
@@ -602,6 +682,25 @@ class CampaignSession:
         edit = self.edit_for(clip_id)
         warnings: list[str] = []
 
+        if start is None and end is None:
+            # Neither bound given: re-rendering the identical window would burn
+            # a full ffmpeg pass to produce a byte-identical clip and report a
+            # "recut" that changed nothing. This is what a model reaches for
+            # when the request was real but no tool fits it, so the error names
+            # the alternatives instead of just refusing.
+            raise ToolError(
+                "recut needs a new 'start' and/or 'end' in source seconds; "
+                "both were omitted, which would re-render the same window.\n"
+                "  -> If the ask was about the picture being cut off at the "
+                "sides, that is framing, not timing: use set_framing "
+                "(mode='fit').\n"
+                "  -> If it was about length, use adjust_pacing.\n"
+                "  -> If it was about on-screen wording, size or position, use "
+                "update_captions.\n"
+                "  -> If a different moment was wanted, call "
+                "list_alternate_moments first to get real timestamps."
+            )
+
         old = (edit.start, edit.end)
         new_start = edit.start if start is None else float(start)
         new_end = edit.end if end is None else float(end)
@@ -765,7 +864,17 @@ class CampaignSession:
 
         if not changes:
             raise ToolError(
-                "Nothing to change. Pass at least one of: text, style, timing, enabled."
+                "Nothing to change: pass at least one of text, style, timing "
+                "or enabled.\n"
+                "  -> 'bigger'/'smaller'/'move it up' is style, e.g. "
+                "style='top' or style={'font_size': 96}.\n"
+                "  -> 'late'/'early' is timing, in seconds (+ = later).\n"
+                "  -> Different wording is text.\n"
+                "  -> If the text is being CUT OFF at the left/right edges, no "
+                "caption setting fixes that -- the source is wider than the "
+                "frame, so use set_framing (mode='fit').\n"
+                "  -> Adding a logo or image is not built; say so rather than "
+                "burning text in its place."
             )
 
         if edit.burn_captions is None:
@@ -788,7 +897,13 @@ class CampaignSession:
 
         track = str(source_track).strip()
         if not track:
-            raise ToolError("source_track is required: 'brief', 'source', or a filename.")
+            raise ToolError(
+                "source_track is required: 'brief' (what the brief mandates), "
+                "'source' (the footage's own audio), or a filename already in "
+                "the campaign folder.\n"
+                "  -> Muting a clip or removing its audio is not built.\n"
+                "  -> Mixing two tracks or changing volume is not built."
+            )
 
         if track not in (AUDIO_BRIEF, AUDIO_SOURCE):
             path = (self.campaign_dir / track).resolve()
@@ -822,6 +937,49 @@ class CampaignSession:
         return self.apply(edit, "update_audio", summary, warnings)
 
     @_tool
+    def set_framing(self, clip_id: str, mode: str) -> ToolResult:
+        """Choose how a differently-shaped source is fitted into the frame.
+
+        'crop' fills the frame and loses the left and right edges -- the
+        short-form default, and the reason a landscape source's end card, logo
+        or edge-anchored on-screen text can arrive cut off. 'fit' keeps every
+        pixel of the source, letterboxed over a blurred enlargement of itself.
+
+        The output aspect ratio is identical either way: it stays exactly what
+        the brief REQUIRES. This decides only what happens to the parts of a
+        source that does not already match that ratio.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        key = re.sub(r"[^a-z]+", "_", str(mode).strip().lower()).strip("_")
+        chosen = _FRAMING_ALIASES.get(key)
+        if chosen is None:
+            raise ToolError(
+                f"Unknown framing mode {mode!r}. Use 'crop' (fill the frame, "
+                f"lose the side edges) or 'fit' (keep the whole frame, "
+                f"letterboxed over a blurred background)."
+            )
+
+        if chosen == edit.reframe_mode:
+            warnings.append(f"{clip_id} was already framed with {chosen!r}")
+
+        if chosen == "pad":
+            warnings.append(
+                "'fit' letterboxes: the footage occupies less of the frame than "
+                "before. Check it still reads on a phone, and that the required "
+                "on-screen text is not sitting over the blurred bars."
+            )
+
+        edit.reframe_mode = chosen
+        summary = (
+            f"Set {clip_id} framing to {chosen!r} "
+            f"({'whole frame kept, letterboxed' if chosen == 'pad' else 'fills the frame, side edges lost'})."
+        )
+        return self.apply(edit, "set_framing", summary, warnings)
+
+    @_tool
     def adjust_pacing(self, clip_id: str, cut_frequency: Any) -> ToolResult:
         """Tighten or loosen a clip by moving its out-point.
 
@@ -845,12 +1003,38 @@ class CampaignSession:
             if key not in _PACING_FACTORS:
                 raise ToolError(
                     f"Unknown pacing {cut_frequency!r}. Use one of: "
-                    f"{', '.join(sorted(_PACING_FACTORS))}, or a multiplier like 0.8."
+                    f"{', '.join(sorted(_PACING_FACTORS))}, or a multiplier "
+                    f"like 0.8 (= 20% shorter).\n"
+                    f"  -> To land on a SPECIFIC new start/end instead, use "
+                    f"recut with real source seconds.\n"
+                    f"  -> Removing dead air from the MIDDLE, or changing "
+                    f"playback speed, is not built -- say so rather than "
+                    f"approximating it by shortening the clip."
                 )
             factor = _PACING_FACTORS[key]
 
         if not 0.1 <= factor <= 5.0:
-            raise ToolError(f"Pacing multiplier {factor} is out of range (0.1-5.0).")
+            raise ToolError(
+                f"Pacing multiplier {factor} is out of range (0.1-5.0). "
+                f"Use e.g. 0.8 for 20% shorter, 1.25 for 25% longer."
+            )
+
+        # A multiplier of 1 is a no-op dressed as an edit: it re-renders the
+        # identical window and reports a successful "adjusted pacing" that
+        # changed nothing. Caught live -- gpt-oss-120b sent exactly this for
+        # "it drags at the end, tighten it up", where the intent was obviously
+        # *shorter*. Same reasoning as recut with neither bound: name the right
+        # value rather than burning an ffmpeg pass to produce the same file.
+        if abs(factor - 1.0) < 1e-9:
+            raise ToolError(
+                "A pacing multiplier of 1 means 'no change', so nothing would "
+                "happen.\n"
+                "  -> Shorter: 'tighter'/'faster', 'much_faster', or a "
+                "multiplier below 1 (0.8 = 20% shorter).\n"
+                "  -> Longer: 'looser'/'slower', 'much_slower', or a "
+                "multiplier above 1 (1.25 = 25% longer).\n"
+                "  -> To land on a SPECIFIC start/end instead, use recut."
+            )
 
         window = self.brief.required.duration
         old_duration = edit.duration
@@ -888,6 +1072,19 @@ class CampaignSession:
             raise ToolError(
                 f"That pacing leaves only {new_end - edit.start:.2f}s "
                 f"(minimum {_MIN_CLIP_S:g}s)."
+            )
+
+        # Clamping to the brief's window, or snapping, can absorb the whole
+        # requested change. That is legitimate -- the clip is already at the
+        # limit -- but it must not read as "done": a user who asked twice for
+        # something shorter deserves to know why it is not getting shorter.
+        if abs((new_end - edit.start) - old_duration) < 0.05:
+            warnings.append(
+                f"this left the length effectively unchanged "
+                f"({old_duration:.2f}s): the clip is already at the edge of the "
+                f"brief's REQUIRED {window} window, or the nearest speech/shot "
+                f"boundary is where it already sits. Ask for a specific "
+                f"start/end with recut if you need to move past that."
             )
 
         edit.end = new_end
@@ -982,6 +1179,11 @@ def update_audio(campaign_dir: Path, clip_id: str, source_track: str) -> ToolRes
 
 
 @_tool
+def set_framing(campaign_dir: Path, clip_id: str, mode: str) -> ToolResult:
+    return open_campaign(campaign_dir).set_framing(clip_id, mode)
+
+
+@_tool
 def adjust_pacing(campaign_dir: Path, clip_id: str, cut_frequency: Any) -> ToolResult:
     return open_campaign(campaign_dir).adjust_pacing(clip_id, cut_frequency)
 
@@ -1002,9 +1204,15 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "name": "recut",
         "description": (
-            "Change which part of the source footage a clip covers. Use for "
-            "'start it on the laugh', 'cut the last few seconds', 'begin at 0:42'. "
-            "Times are absolute seconds within the source file."
+            "Move WHERE in the source footage a clip starts and ends. Use for "
+            "'start it on the laugh', 'begin at 0:42', 'start a bit earlier/"
+            "later', 'cut the first few seconds', 'it starts too soon', 'trim "
+            "the intro', 'end before he turns around'. Times are absolute "
+            "seconds within the source file, so you must know a real timestamp "
+            "-- call list_alternate_moments if you do not. NOT for: the "
+            "picture being cut off at the sides (set_framing), overall length "
+            "with no specific moment in mind (adjust_pacing), or removing a "
+            "chunk from the middle (not built)."
         ),
         "input_schema": {
             "type": "object",
@@ -1023,9 +1231,19 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "name": "list_alternate_moments",
         "description": (
-            "List every scored candidate moment in this campaign, with why each "
-            "was picked. Use when asked for a different moment, a better hook, or "
-            "what else is available. Read-only."
+            "Read the CURRENT STATE of every clip in this campaign, plus every "
+            "scored alternate moment and why each was picked. Returns each "
+            "clip's `current_settings` -- its in/out points, framing mode "
+            "(crop vs pad), caption preset and audio track -- so this is how "
+            "you answer ANY 'what is this clip set to right now', 'which "
+            "framing is it using', 'how long is it', 'what did we change' "
+            "question. Also use for 'show me something different', 'what else "
+            "is there', 'is there a better hook', 'what are my options', and "
+            "call it FIRST whenever you need a real timestamp and do not have "
+            "one -- it is the only way to get true source times without "
+            "guessing. Read-only: it never changes a clip, so prefer it over "
+            "assuming, and never say you cannot look something up before "
+            "trying it."
         ),
         "input_schema": {
             "type": "object",
@@ -1037,9 +1255,14 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "name": "update_captions",
         "description": (
-            "Change burned-in captions: wording, visual style, timing offset, or "
-            "turn them off. Use for 'bigger captions', 'captions at the top', "
-            "'captions are half a second late', 'no captions'."
+            "Change the burned-in text: wording, size, colour, position, "
+            "timing, or on/off. Use for 'bigger/smaller captions', 'move the "
+            "text up or down', 'captions are half a second late/early', 'wrong "
+            "words', 'it says the brand name wrong', 'the subtitles sit behind "
+            "the TikTok buttons', 'no captions', 'add a headline'. Pass at "
+            "least one of text/style/timing/enabled. NOT for: an IMAGE or logo "
+            "overlay (not built), or text being cut off at the frame edges "
+            "because the source is landscape (that is set_framing)."
         ),
         "input_schema": {
             "type": "object",
@@ -1068,9 +1291,14 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "name": "update_audio",
         "description": (
-            "Set the clip's audio track: 'brief' (whatever the brief requires), "
-            "'source' (the footage's own audio), or the filename of an audio file "
-            "already in the campaign folder. Never downloads audio."
+            "Choose WHICH audio track the clip uses: 'brief' (whatever the "
+            "brief requires), 'source' (the footage's own audio), or the "
+            "filename of an audio file the user has already put in the "
+            "campaign folder. Use for 'use the original game audio', 'put the "
+            "required song back', 'use my-track.mp3'. It cannot mute a clip, "
+            "mix two tracks, or change volume, and it NEVER downloads or "
+            "fetches audio -- if a file is not already in the folder, say so "
+            "and let the user add it."
         ),
         "input_schema": {
             "type": "object",
@@ -1082,10 +1310,42 @@ TOOL_SCHEMAS: list[dict] = [
         },
     },
     {
+        "name": "set_framing",
+        "description": (
+            "Fix a clip whose picture is cut off at the left and right edges. "
+            "The source is reframed to the brief's required aspect ratio; this "
+            "chooses how. 'crop' fills the frame and loses the side edges "
+            "(default). 'fit' keeps the whole source frame, letterboxed over a "
+            "blurred background. Use 'fit' for 'the end screen text is cut "
+            "off', 'the logo is chopped', 'part of the picture is missing at "
+            "the sides', 'it was landscape and now it's cropped too tight'. "
+            "Does NOT change the output aspect ratio, which stays exactly what "
+            "the brief REQUIRES, and does NOT move or resize burned captions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string", "description": "e.g. 'candidate_01'"},
+                "mode": {
+                    "type": "string",
+                    "description": (
+                        "'fit' to keep the whole frame (letterboxed), or 'crop' "
+                        "to fill the frame and lose the side edges."
+                    ),
+                },
+            },
+            "required": ["clip_id", "mode"],
+        },
+    },
+    {
         "name": "adjust_pacing",
         "description": (
             "Make a clip shorter or longer by moving its out-point, snapped to "
-            "speech and shot boundaries. Use for 'tighten it up', 'let it breathe'. "
+            "speech and shot boundaries. Use for 'tighten it up', 'let it breathe', "
+            "'it drags at the end', 'too long', 'too short', 'make it punchier', "
+            "'trim a couple of seconds' -- i.e. length changes where the user has "
+            "not named a specific new moment. If they DID name one ('start at "
+            "0:42'), use recut instead. "
             "Does NOT add internal jump cuts or change playback speed."
         ),
         "input_schema": {

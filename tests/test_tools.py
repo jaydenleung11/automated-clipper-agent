@@ -28,8 +28,8 @@ from clipper.report import read_candidates_json, write_candidates_json
 from clipper.signals_cache import load_signals, save_signals
 from clipper.style import StyleProfile
 from clipper.tools import (
-    TOOL_SCHEMAS, ToolResult, _boundaries, _normalize_clip_id, _snap,
-    _synthetic_transcript, _transcript_in_window,
+    NOT_BUILT, TOOL_SCHEMAS, ToolResult, _boundaries, _normalize_clip_id,
+    _not_built_lines, _snap, _synthetic_transcript, _transcript_in_window,
 )
 
 fails = []
@@ -219,9 +219,9 @@ names = [t["name"] for t in TOOL_SCHEMAS]
 print(f"  {names}")
 required_tools = {
     "recut", "list_alternate_moments", "update_captions", "update_audio",
-    "adjust_pacing", "check_requirement_compliance",
+    "set_framing", "adjust_pacing", "check_requirement_compliance",
 }
-expect(set(names) == required_tools, "all six tools are declared")
+expect(set(names) == required_tools, "all seven tools are declared")
 expect(len(names) == len(set(names)), "no duplicate tool names")
 for schema in TOOL_SCHEMAS:
     expect(bool(schema.get("description")), f"{schema['name']} has a description")
@@ -235,6 +235,41 @@ expect("bold_punch" in caption_style["input_schema"]["properties"]["style"]["des
        "the caption schema names the real presets")
 expect(all(p in PRESETS for p in ("default", "bold_punch", "boxed", "minimal", "top")),
        "the presets named in the schema actually exist")
+
+print("\n=== tool descriptions steer, and errors name the right alternative ===")
+# Symptom vocabulary, not tool jargon: users describe what they SEE. A model
+# with no matching description performs the nearest edit instead of declining,
+# which is the failure that produced a null-argument recut in the field.
+by_tool = {t["name"]: t["description"].lower() for t in TOOL_SCHEMAS}
+for tool_name, phrase in [
+    ("set_framing", "cut off"),
+    ("set_framing", "landscape"),
+    ("update_captions", "late"),
+    ("adjust_pacing", "too long"),
+    ("recut", "0:42"),
+    ("list_alternate_moments", "right now"),
+]:
+    expect(phrase in by_tool[tool_name],
+           f"{tool_name} description carries the symptom {phrase!r}")
+
+# The two tools whose scope is easiest to overstate must keep denying what they
+# cannot do, in the text the model actually reads.
+expect("does not change the output aspect ratio" in by_tool["set_framing"],
+       "set_framing denies changing the aspect ratio (a REQUIRED element)")
+expect("does not add internal jump cuts or change playback speed"
+       in by_tool["adjust_pacing"],
+       "adjust_pacing's scope limit survives the vocabulary rewrite")
+
+# NOT_BUILT is a promise of absence. An entry naming a tool that DOES exist
+# would make the model decline something it could actually do.
+expect(NOT_BUILT, "the not-built registry is non-empty")
+for ask in NOT_BUILT:
+    expect(ask not in {t["name"] for t in TOOL_SCHEMAS},
+           f"not-built entry {ask!r} is not also a real tool")
+expect(any("aspect ratio" in a for a in NOT_BUILT),
+       "changing the required aspect ratio is explicitly declared out of scope")
+expect(len(_not_built_lines()) == len(NOT_BUILT),
+       "every not-built entry reaches the prompt")
 
 print("\n" + "=" * 60)
 if fails:

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from clipper.brief import (
     parse_aspect_ratio, parse_duration, parse_hashtags,
     parse_candidate_count, parse_platforms, _is_placeholder,
+    _is_source_audio_phrase,
 )
 
 fails = []
@@ -64,6 +65,17 @@ check("dupes", parse_hashtags("#ad #AD #ad")[0], ["#ad"])
 print("\n--- candidate count ---")
 for s, want in [("3-5", 5), ("4", 4), ("default 3-5", 5), ("", 4), ("lots", 4)]:
     check(f"count {s!r}", parse_candidate_count(s) if s else 4, want)
+
+print("\n--- source-audio phrasing (no dedicated audio file required) ---")
+for s, want in [
+    ("only the audio from the official Modern Warfare 4 content assets", True),
+    ("original game audio only, no added music", True),
+    ("use the source footage's own audio", True),
+    ("no added music or background audio of any kind", True),
+    ("Levitating - Dua Lipa.mp3", False),
+    ("official campaign theme song (provided separately)", False),
+]:
+    check(f"source-audio phrase {s[:40]!r}", _is_source_audio_phrase(s), want)
 
 print("\n--- platforms ---")
 check("platforms", parse_platforms("TikTok / IG Reels, YT Shorts"),

@@ -47,12 +47,23 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `DESIGN-NOTES.md` — the dashboard's visual direction, tokens and the reasoning
   behind them. Read before restyling anything in `webui/`
 
-### The six chat-facing tools (`clipper/tools.py`)
+### The seven chat-facing tools (`clipper/tools.py`)
 `open_campaign`, `recut`, `list_alternate_moments`, `update_captions`,
-`update_audio`, `adjust_pacing`, plus `check_requirement_compliance` — the
-compliance entrypoint the chat loop must call after every mutating edit. It wraps
-`clipper.compliance.check_compliance`; call the `tools.py` wrapper, not the
-lower-level function, so renderer claims are threaded in correctly.
+`update_audio`, `set_framing`, `adjust_pacing`, plus
+`check_requirement_compliance` — the compliance entrypoint the chat loop must
+call after every mutating edit. It wraps `clipper.compliance.check_compliance`;
+call the `tools.py` wrapper, not the lower-level function, so renderer claims
+are threaded in correctly.
+
+`set_framing` exposes `ClipEdit.reframe_mode` (`crop` / `pad`), which the
+renderer and the CLI's `--reframe` already supported but chat could not reach.
+It exists because a landscape source cropped to 9:16 loses its side edges, so a
+trailer's end card or logo arrives visibly chopped, and no tool could fix it.
+It does NOT change the output aspect ratio — that stays exactly what the brief
+REQUIRES; it only decides what happens to the parts of a differently-shaped
+source that do not fit. Accepts `fit`/`letterbox`/`contain` for `pad` and
+`fill`/`zoom`/`cover` for `crop`, because users describe the symptom ("cut off
+at the sides"), never the mode name.
 
 ## Architecture (in build order)
 1. **Render stage** (`clipper/tools.py` etc.) — DONE. Plain Python/ffmpeg pipeline, no
@@ -251,6 +262,114 @@ verdict as a pass.
   replayed, forwarded. A partial is deliberately shape-identical to a 200 so one
   renderer handles both; the marker is the only thing distinguishing them, and it
   is present on both paths (`false` on a 200) so it can never be ambiguously absent.
+
+## Tool design is the ceiling, not model intelligence
+
+Measured, not assumed. A live A/B on 2026-08-06 (real Groq calls, real renders,
+one isolated campaign copy per run, single-tier chain so nothing was masked by
+fallover) across three models and three scenarios:
+
+| model | framing | guardrail | pacing |
+|---|---|---|---|
+| `llama-3.3-70b-versatile` | PASS | PASS | **400 `tool_use_failed`** — emitted a malformed function call, turn died |
+| `openai/gpt-oss-120b` | PASS | PASS | PASS, but sent `cut_frequency: 1` (a no-op — see below) |
+| `openai/gpt-oss-20b` | PASS | PASS | PASS on retry: sent `"tighten"`, read the error, self-corrected to `"tighter"` |
+
+8/9. All three picked `set_framing` correctly on "the ending screen is cut off
+on the sides" — the request that used to fail — and all three flagged the
+captions-off guardrail violation, with Python reporting
+`violations: ['Required on-screen text']` every time.
+
+**What that shows.** The original field failure was never intelligence: the
+model understood the request and had no tool for it. The two remaining failure
+modes are *mechanical* (malformed tool call) and *fixable by better errors* —
+gpt-oss-20b's self-correction is the steering error working exactly as
+intended, inside one turn.
+
+So: **when the chat layer behaves badly, suspect the tool surface first.**
+Symptom vocabulary in descriptions and errors that name the right alternative
+buy more than swapping models does. Both are cheap; neither is optional.
+
+`llama-3.3-70b-versatile` is the only model observed emitting a malformed tool
+call. It remains the configured Groq default; the picker offers the gpt-oss
+models, and switching the default is worth considering if that recurs.
+**Groq's free tier is TOKENS-per-minute limited** (8k for gpt-oss, 12k for
+llama-3.3-70b) and one turn of this system prompt plus seven tool schemas is a
+large fraction of that — 4 of 9 runs initially 429'd purely on pacing, which is
+an operational fact about batch testing, not a model failure.
+
+### The rules that follow from it
+
+- **Every tool description carries the words users actually say** ("cut off at
+  the sides", "it drags at the end", "captions are late"), plus an explicit NOT
+  list pointing at the right tool. Tested in `tests/test_tools.py`.
+- **Every rejection names the alternative.** A bare "invalid argument" leaves a
+  weak model to guess again; "use set_framing (mode='fit')" gets a correct
+  retry in the same turn, as observed.
+- **`tools.NOT_BUILT` is the honest-gap registry**, rendered into the system
+  prompt. It exists because "no tool fits" is the worst failure mode — the
+  model performs a real edit nobody asked for. An entry there is a *promise of
+  absence*: if one gets built, delete it in the same change, or the model will
+  decline something it can do. A test asserts no entry names a real tool.
+- **A no-op dressed as an edit is a bug.** `recut` with neither bound, and
+  `adjust_pacing` with a multiplier of 1, both used to burn a full ffmpeg pass
+  re-rendering an identical clip and report success. The A/B caught the pacing
+  one live. Both now raise and steer. When pacing is absorbed by the brief's
+  duration clamp, that is legitimate but still warns — "already at the limit"
+  must not read as "done".
+
+## The chat model picker
+
+`/chat` takes an optional `model`, and the composer has a picker bottom-right.
+Two properties make it safe, and both have tests:
+
+1. **Allow-list, never passthrough.** The wire carries a `key` from
+   `CHAT_MODEL_CHOICES`, not a model id. Unknown key → 422, deliberately *not*
+   a silent fall back to the default: a user who picked a model and quietly got
+   a different one has been misinformed about who answered.
+2. **A choice names a TIER as well as a model.** `ChatEngine(model=...)` alone
+   rewrites the head tier's id in place, so picking a Gemini model while Groq
+   leads would send a Gemini id to Groq. `chain_for_choice` puts the chosen
+   tier first *with* that model and keeps the rest behind it, so an explicit
+   pick does not cost the user their fallback.
+
+The list is derived from `PROVIDER_CHAIN`, so a parked tier never appears —
+picking one would "work" by silently falling through to a different provider
+than the one named. Options are rendered server-side rather than fetched: the
+list is static per process, and `tests/test_dashboard.py` vets every fetch
+target in `app.js` by source text. `GET /chat/models` is declared BEFORE
+`/chat/{campaign_id}` or "models" parses as a campaign id.
+
+## Optional tool arguments accept an explicit `null` — both halves, or neither
+
+Weaker free-tier models spell "I am not setting this" as `"start": null`
+rather than by omitting the key. Providers validate the tool call against the
+schema **we** sent them, server-side, *before* we ever see it — so a bare
+`{"type": "number"}` on an optional argument turns that habit into a hard 400
+that kills the entire turn. Groq did exactly this on `recut`:
+`'/start': expected number, but got null`, surfaced to the user as a 502.
+
+The fix is two halves that only work together, in `llm_client.py`:
+
+1. **`_allow_null`** widens every OPTIONAL property to `anyOf: [..., null]` in
+   `to_openai_tools`. REQUIRED properties are deliberately left alone — there,
+   null is a genuine error and must still be rejected, not swallowed.
+2. **`_drop_null_optionals`** strips those nulls at dispatch so the handler
+   sees "omitted". Passing the null through is **not** equivalent: it would
+   overwrite non-`None` defaults, and `recut(snap=True)` becoming
+   `snap=None` would silently disable boundary snapping on every recut.
+
+Keep them in sync. Widening the schema without stripping at dispatch converts a
+loud 400 into a silent wrong edit, which is strictly worse.
+
+**`recut` with neither `start` nor `end` is an error, not a no-op.** It would
+re-render an identical window — a full ffmpeg pass to produce a byte-identical
+clip, reported as a "recut" that changed nothing. That call is what a model
+emits when the request was real but no tool fit it, so the error names the
+alternatives (`set_framing`, `adjust_pacing`, `update_captions`,
+`list_alternate_moments`) instead of merely refusing. It comes back to the
+model as a tool message, so it can self-correct inside the same turn. Don't
+"fix" it into succeeding quietly.
 
 ## Non-negotiable invariants (do not "simplify" these away)
 
@@ -477,6 +596,21 @@ Neither of these is waiting on engineering work — don't start them speculative
   `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
+- **ffmpeg's context pointer made the same failure render as different bytes
+  every load.** ffmpeg tags log lines with the address of the context that
+  emitted them (`[mov,mp4,... @ 000001c42c1ff780] moov atom not found`); it
+  changes per process. The dashboard shows captured stderr, so a full page load
+  and a fragment swap of one broken clip disagreed byte-for-byte — and *two
+  identical full page loads* did too. `tests/test_dashboard.py` compares those
+  two paths byte-for-byte to prove they cannot drift, so it failed for a reason
+  that had nothing to do with drift. Fixed at the source in
+  `media._strip_context_pointers`, **not** by masking the address in the
+  assertion: masking would have weakened a real invariant to accommodate noise,
+  and left the UI emitting nondeterministic text. The demuxer tag survives —
+  only the pointer goes. Both spellings are handled (` @ 0x7f8e…` on
+  Linux/macOS builds, bare hex on Windows). Mutation-tested: restoring the raw
+  text fails 3 assertions in `test_render.py` and takes `test_dashboard.py`
+  down with it.
 - **A fix is not verified until it is checked at the entry point the PRODUCT
   uses, not the function you happened to touch first.** Learned the hard way on
   the rank bug below: `generate_candidates` was fixed and had a passing

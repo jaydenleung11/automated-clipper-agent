@@ -1089,11 +1089,56 @@ def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
         "Clear chat history &mdash; starts a fresh conversation for this "
         "campaign. Does not touch your clips, renders or speech transcripts."
         "</label>"
+        # Model picker and Send share one right-aligned footer row: the choice
+        # applies to the turn you are about to send, so it belongs beside the
+        # button that sends it, not up in the panel header.
+        '<div class="chat-actions">'
+        f"{_model_picker_html()}"
         '<button type="submit" id="chat-send">Send</button>'
+        "</div>"
         "</form>"
         '<p class="hint boundary">This tool never posts, submits, uploads or schedules '
         "anything. When a clip is right, you download it and post it yourself.</p>"
         "</aside>"
+    )
+
+
+def _model_picker_html() -> str:
+    """The "who answers" control, bottom-right under the composer.
+
+    Rendered SERVER-SIDE from `llm_client.CHAT_MODEL_CHOICES` rather than
+    fetched, for two reasons: the option list is static per process, and
+    `tests/test_dashboard.py` vets every fetch target in `app.js` by its source
+    text -- adding a request here would buy nothing and cost that guarantee.
+
+    A plain <select> because it needs no JavaScript to be usable or readable.
+    The value is a KEY from the allow-list, never a model id, so nothing a user
+    can type reaches a provider; `/chat` re-validates it server-side regardless
+    of what this control sends.
+
+    Tiers with no key are listed but DISABLED rather than hidden: an option
+    that silently vanishes looks like a bug, while a greyed one with a reason
+    tells the user what to fix.
+    """
+    keyed = {
+        p.name: llm_client.provider_key_present(p)
+        for p in llm_client.PROVIDER_CHAIN
+    }
+    options = [
+        '<option value="">Automatic &mdash; use the configured chain</option>'
+    ]
+    for choice in llm_client.CHAT_MODEL_CHOICES:
+        configured = keyed.get(choice.provider, False)
+        label = choice.label if configured else f"{choice.label} (no API key set)"
+        options.append(
+            f'<option value="{esc(choice.key)}"'
+            f'{"" if configured else " disabled"}>{esc(label)}</option>'
+        )
+    return (
+        '<div class="model-picker">'
+        '<label for="chat-model">Model</label>'
+        f'<select id="chat-model" name="model">{"".join(options)}</select>'
+        "</div>"
     )
 
 

@@ -106,6 +106,34 @@ def _is_explicit_none(value: str) -> bool:
     return v.startswith("none specified") or v.startswith("none ")
 
 
+# Phrases meaning "use whatever audio is already in the supplied footage" --
+# the author is still stating a requirement (no added music/SFX/voiceover),
+# just not naming an external track to go fetch. Distinct from
+# _is_explicit_none: these briefs DO fill in the Audio field, often at length
+# ("only the audio from the official ... content assets"), so treating that
+# text as a literal filename to search for turned a same-file audio
+# requirement into a hard rejection.
+_SOURCE_AUDIO_PHRASES = (
+    "source audio",
+    "source footage",
+    "source video",
+    "original audio",
+    "original game audio",
+    "in-game audio",
+    "in game audio",
+    "own audio",
+    "content asset",
+    "no added music",
+    "no added audio",
+    "no music",
+)
+
+
+def _is_source_audio_phrase(value: str) -> bool:
+    v = value.strip().lower()
+    return any(phrase in v for phrase in _SOURCE_AUDIO_PHRASES)
+
+
 def _strip_trailing_hint(value: str) -> str:
     """Drop a trailing parenthesised hint the author wrote around real data.
 
@@ -575,28 +603,34 @@ def parse_brief(campaign_dir: Path) -> tuple[Optional[Brief], IssueList]:
     audio_file: Optional[Path] = None
     use_source_audio = True
     if audio_raw and not _is_explicit_none(audio_raw):
-        use_source_audio = False
-        candidate_name = _strip_trailing_hint(audio_raw.splitlines()[0]).strip("`\"'")
-        audio_path = campaign_dir / candidate_name
-        if audio_path.is_file():
-            audio_file = audio_path.resolve()
+        if _is_source_audio_phrase(audio_raw):
+            # The brief is requiring "no added audio", not naming an external
+            # file to fetch -- the audio to use is whatever is already in the
+            # supplied footage, same as an unfilled/"none" audio field.
+            use_source_audio = True
         else:
-            matches = sorted(campaign_dir.glob(f"{candidate_name}*"))
-            if len(matches) == 1 and matches[0].is_file():
-                audio_file = matches[0].resolve()
-                issues.warn(
-                    "Required audio",
-                    f"'{candidate_name}' matched '{audio_file.name}'",
-                    "Confirm this is the exact track the brief mandates.",
-                )
+            use_source_audio = False
+            candidate_name = _strip_trailing_hint(audio_raw.splitlines()[0]).strip("`\"'")
+            audio_path = campaign_dir / candidate_name
+            if audio_path.is_file():
+                audio_file = audio_path.resolve()
             else:
-                issues.error(
-                    "Required audio",
-                    f"brief requires audio '{candidate_name}' but no such file is "
-                    f"in the campaign folder",
-                    "Download the exact required track into this folder yourself, "
-                    "then re-run. The tool will not fetch audio.",
-                )
+                matches = sorted(campaign_dir.glob(f"{candidate_name}*"))
+                if len(matches) == 1 and matches[0].is_file():
+                    audio_file = matches[0].resolve()
+                    issues.warn(
+                        "Required audio",
+                        f"'{candidate_name}' matched '{audio_file.name}'",
+                        "Confirm this is the exact track the brief mandates.",
+                    )
+                else:
+                    issues.error(
+                        "Required audio",
+                        f"brief requires audio '{candidate_name}' but no such file is "
+                        f"in the campaign folder",
+                        "Download the exact required track into this folder yourself, "
+                        "then re-run. The tool will not fetch audio.",
+                    )
 
     on_screen_text = field_of(required_sec, "text") or field_of(required_sec, "caption")
 

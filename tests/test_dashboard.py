@@ -328,6 +328,30 @@ if llm_client is not None:
         "the 5xx outcome is still part of the contract's closed set",
     )
 
+    print("\n--- the chat model picker ---")
+    _picker = dashboard._chat_sidebar_html(CAMPAIGN_ID)
+    expect('id="chat-model"' in _picker, "the composer carries a model picker")
+    expect('<option value="">' in _picker,
+           "'Automatic' is an option and its value is empty -- the same thing "
+           "the endpoint treats as 'use the configured chain'")
+    expect(_picker.index('id="chat-model"') > _picker.index('id="chat-message"'),
+           "the picker sits BELOW the message box, not above it")
+    expect('class="chat-actions"' in _picker
+           and _picker.index('class="chat-actions"')
+               < _picker.index('id="chat-send"'),
+           "picker and Send share the bottom action row")
+    # Every offered value must be a key the endpoint really accepts. A stale
+    # option would 422 the turn with no way for the user to tell why.
+    for _choice in llm_client.CHAT_MODEL_CHOICES:
+        expect(f'value="{_choice.key}"' in _picker,
+               f"picker offers {_choice.key!r}")
+        expect(llm_client.resolve_model_choice(_choice.key) is not None,
+               f"...and {_choice.key!r} is accepted by the allow-list")
+    expect("chat-model" in STATIC_JS and "clipper.chatModel" in STATIC_JS,
+           "app.js reads the picker and persists the choice")
+    expect('model: (modelBox && modelBox.value) || ""' in STATIC_JS,
+           "app.js sends the picker value, defaulting to '' (the chain)")
+
 
 # ==========================================================================
 print("\n=== {status, report} cannot disagree on the live-refresh path ===")
@@ -1185,6 +1209,26 @@ else:
            "the dashboard is reachable once the router is included")
     r = wired.get("/", follow_redirects=False)
     expect(r.status_code == 307, "GET / lands on the dashboard")
+
+    # /chat/models must not be swallowed by /chat/{campaign_id}: registered the
+    # wrong way round, "models" parses as a campaign id and 422s on validation.
+    r = wired.get("/chat/models")
+    expect(r.status_code == 200,
+           f"GET /chat/models is reachable, not captured by the campaign "
+           f"route ({r.status_code})")
+    if r.status_code == 200 and llm_client is not None:
+        expect({m["key"] for m in r.json()["models"]}
+               == {c.key for c in llm_client.CHAT_MODEL_CHOICES},
+               "the endpoint advertises exactly the allow-list, no more, no less")
+        expect(r.json()["default"] == "",
+               "the advertised default is the empty 'use the chain' key")
+    # An unknown key is refused rather than quietly answered by the default: a
+    # user who picked a model and silently got a different one was misinformed.
+    r = wired.post(f"/chat/{CAMPAIGN_ID}",
+                   json={"message": "hi", "model": "not-a-real-key"})
+    expect(r.status_code == 422,
+           f"an unknown model key is a 422, not a silent fallback to the "
+           f"default ({r.status_code})")
 
     paths = {getattr(rt, "path", "") for rt in clipper_server.app.routes}
     expect("/chat/{campaign_id}" in paths, "the chat endpoint is still registered")

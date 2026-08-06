@@ -46,7 +46,9 @@ from clipper.llm_client import (
     PROVIDER_ENV_VARS, QWEN_MODEL, TRANSIENT_RETRY_ATTEMPTS, CampaignNotFound,
     ChatEngine, ChatHistoryStore, ChatTurnResult, ComplianceEntry,
     InvalidRequest, LLMNotConfigured, ProviderChainExhausted, ProviderConfig,
-    ProviderRouter, ToolCallRecord, api_key_configured, build_dispatch,
+    ProviderRouter, ToolCallRecord, CHAT_MODEL_CHOICES, _drop_null_optionals,
+    chain_for_choice, resolve_model_choice,
+    api_key_configured, build_dispatch,
     build_system_prompt, configured_providers, is_auth_error, is_quota_error,
     is_transient_server_error, provider_key_present, redact, require_api_key,
     resolve_campaign_dir, retry_delay_s, to_openai_tools, trim_history,
@@ -168,7 +170,7 @@ class FakeSession:
         self.compliance_raises = compliance_raises
         self.calls = []
 
-    # -- the six model-facing tools -------------------------------------
+    # -- the seven model-facing tools -----------------------------------
 
     def _mutate(self, tool, **kwargs):
         self.calls.append((tool, kwargs))
@@ -190,6 +192,9 @@ class FakeSession:
 
     def update_audio(self, **kwargs):
         return self._mutate("update_audio", **kwargs)
+
+    def set_framing(self, **kwargs):
+        return self._mutate("set_framing", **kwargs)
 
     def adjust_pacing(self, **kwargs):
         return self._mutate("adjust_pacing", **kwargs)
@@ -410,7 +415,7 @@ want_names = {s["name"] for s in TOOL_SCHEMAS}
 got_names = {t["function"]["name"] for t in OPENAI_TOOLS}
 expect(got_names == want_names, f"translated set matches TOOL_SCHEMAS name-for-name: {sorted(got_names)}")
 expect(len(OPENAI_TOOLS) == len(TOOL_SCHEMAS), "no tools invented or dropped in translation")
-expect(len(want_names) == 6, f"six model-facing tools (got {len(want_names)})")
+expect(len(want_names) == 7, f"seven model-facing tools (got {len(want_names)})")
 expect("open_campaign" not in got_names, "open_campaign is not exposed to the model")
 
 for tool in OPENAI_TOOLS:
@@ -442,8 +447,104 @@ style_param = [t for t in OPENAI_TOOLS if t["function"]["name"] == "update_capti
 ]["parameters"]["properties"]["style"]
 expect("type" not in style_param, "union type list rewritten out of `type`")
 expect(
-    style_param.get("anyOf") == [{"type": "string"}, {"type": "object"}],
-    f"union type normalised losslessly to anyOf (got {style_param.get('anyOf')})",
+    style_param.get("anyOf") == [
+        {"type": "string"}, {"type": "object"}, {"type": "null"},
+    ],
+    f"union type normalised losslessly to anyOf, plus the null variant every "
+    f"OPTIONAL property carries (got {style_param.get('anyOf')})",
+)
+
+# Optional arguments must accept an explicit null. Providers validate the tool
+# call against this schema server-side, so a bare {"type": "number"} turns a
+# model's `"start": null` habit into a hard 400 that kills the whole turn --
+# which is exactly what Groq did to recut ('/start': expected number, got null).
+recut_params = [t for t in OPENAI_TOOLS if t["function"]["name"] == "recut"][0][
+    "function"
+]["parameters"]
+for optional in ("start", "end", "snap"):
+    variants = recut_params["properties"][optional].get("anyOf") or []
+    expect(
+        {"type": "null"} in variants,
+        f"recut.{optional} is optional, so it tolerates an explicit null "
+        f"(got {variants})",
+    )
+expect(
+    "number" in str(recut_params["properties"]["start"].get("anyOf")),
+    "recut.start still declares its real type alongside null",
+)
+# Required arguments must NOT be widened: there, null is a genuine error and
+# swallowing it would hide a broken call instead of surfacing it.
+clip_id_param = recut_params["properties"]["clip_id"]
+expect(
+    {"type": "null"} not in (clip_id_param.get("anyOf") or []),
+    "recut.clip_id is REQUIRED, so null is still rejected rather than widened",
+)
+expect(
+    clip_id_param.get("type") == "string",
+    "a required property is left exactly as TOOL_SCHEMAS declared it",
+)
+
+# ...and the dispatch side of the same contract: null on an optional argument
+# must reach the handler as "omitted", or a non-None default is destroyed.
+expect(
+    _drop_null_optionals("recut", {"clip_id": "c1", "start": 3.0, "end": None})
+    == {"clip_id": "c1", "start": 3.0},
+    "a null optional is stripped before the handler sees it",
+)
+expect(
+    "snap" not in _drop_null_optionals("recut", {"clip_id": "c1", "snap": None}),
+    "a null `snap` is stripped, so recut's snap=True default survives "
+    "(passing None through would silently disable boundary snapping)",
+)
+expect(
+    _drop_null_optionals("update_audio", {"clip_id": "c1", "source_track": None})
+    == {"clip_id": "c1", "source_track": None},
+    "a null in a REQUIRED slot is left in place for the handler to reject",
+)
+
+print("\n=== chat model picker ===")
+# The picker is an ALLOW-LIST, not a passthrough: nothing a caller types may
+# reach a provider as a model id.
+expect(
+    resolve_model_choice(None) is None and resolve_model_choice("") is None,
+    "omitted / empty means 'use the configured chain', not an error",
+)
+for bogus in ("gpt-4", "../../etc/passwd", "groq:made-up-model", "qwen:qwen-plus"):
+    try:
+        resolve_model_choice(bogus)
+        expect(False, f"{bogus!r} was accepted -- allow-list is not enforced")
+    except InvalidRequest:
+        expect(True, f"{bogus!r} is refused rather than passed to a provider")
+expect(
+    all(c.key.startswith(c.provider + ":") for c in CHAT_MODEL_CHOICES),
+    "every choice key names the tier it belongs to",
+)
+_parked = {p.name for p in PARKED_PROVIDERS}
+expect(
+    not any(c.provider in _parked for c in CHAT_MODEL_CHOICES),
+    "a PARKED tier never appears in the picker -- it would 'work' by silently "
+    "falling through to a different provider than the one named",
+)
+
+# A choice must reorder the chain, not just rewrite the head tier's model id:
+# rewriting alone would send a Gemini id to whatever tier happens to lead.
+_gem = [c for c in CHAT_MODEL_CHOICES if c.provider == "gemini"]
+if _gem:
+    _chain = chain_for_choice(_gem[0])
+    expect(_chain[0].name == "gemini", "the chosen tier leads the chain")
+    expect(_chain[0].model == _gem[0].model, "...carrying the chosen model id")
+    expect(
+        {c.name for c in _chain} == {c.name for c in PROVIDER_CHAIN},
+        "the other tiers stay in the chain as fallback -- picking a model does "
+        "not cost the user their resilience",
+    )
+    expect(
+        len({c.name for c in _chain}) == len(_chain),
+        "the chosen tier is not duplicated into the tail",
+    )
+expect(
+    [c.name for c in chain_for_choice(None)] == [c.name for c in PROVIDER_CHAIN],
+    "no choice leaves the configured chain exactly as it is",
 )
 expect(
     style_param["description"] == by_name["update_captions"]["input_schema"]["properties"]["style"]["description"],
@@ -484,8 +585,10 @@ expect(
     "a model-supplied tool name never reaches getattr() on the session",
 )
 expect(
-    MUTATING_TOOLS == {"recut", "update_captions", "update_audio", "adjust_pacing"},
-    "the mutating set is exactly the four clip-changing tools",
+    MUTATING_TOOLS == {
+        "recut", "update_captions", "update_audio", "adjust_pacing", "set_framing",
+    },
+    "the mutating set is exactly the five clip-changing tools",
 )
 expect(
     MUTATING_TOOLS < want_names,

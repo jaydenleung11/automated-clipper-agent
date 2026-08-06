@@ -108,7 +108,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from .tools import TOOL_SCHEMAS, CampaignSession, ToolResult
+from .tools import TOOL_SCHEMAS, CampaignSession, ToolResult, _not_built_lines
 
 # --------------------------------------------------------------------------
 # Provider chain -- one model id, one base url, one env var name per tier.
@@ -346,6 +346,142 @@ API_KEY_ENV = PRIMARY_PROVIDER.env_var
 # tier's key still needs to be gitignored and redacted like any other.
 PROVIDER_ENV_VARS: tuple[str, ...] = tuple(p.env_var for p in ALL_PROVIDERS)
 
+
+# --------------------------------------------------------------------------
+# User-selectable models
+# --------------------------------------------------------------------------
+#
+# The chat UI lets the user pick who answers. Two rules make that safe:
+#
+# 1. **An ALLOW-LIST, never a free-text passthrough.** The wire carries a
+#    `key` from this table, not a model id, so no user-supplied string ever
+#    reaches a provider. An unknown key is a 422, not a best-effort attempt.
+# 2. **A choice names a TIER as well as a model.** `ChatEngine(model=...)`
+#    alone would rewrite the head tier's id in place, so picking a Gemini model
+#    while Groq is the head would send a Gemini id to Groq and get a confusing
+#    404. Every choice therefore carries the provider it belongs to, and the
+#    chain is reordered so that tier answers first.
+#
+# The remaining tiers stay behind the chosen one as fallback, so picking a
+# model does not throw away the chain's resilience. `provider_fallback` already
+# compares against the head of the chain ACTUALLY IN USE, so a reordered chain
+# reports "no downgrade" when the chosen tier answers, and flags it honestly
+# when something behind it had to.
+#
+# Model ids here are OFFERED, not pinned: `ModelResolver` still validates each
+# against the live catalogue and substitutes if it has gone stale, exactly as
+# it does for the per-tier defaults.
+
+
+@dataclass(frozen=True)
+class SelectableModel:
+    """One entry in the chat model picker."""
+
+    key: str  # stable wire id, e.g. "groq:openai/gpt-oss-120b"
+    provider: str  # tier name it must run on
+    model: str  # id sent to that tier
+    label: str  # what the user sees
+    note: str = ""  # one-line "why you'd pick this"
+
+    def to_dict(self) -> dict:
+        return {
+            "key": self.key,
+            "provider": self.provider,
+            "model": self.model,
+            "label": self.label,
+            "note": self.note,
+        }
+
+
+# "" means "use the configured chain as-is" -- the default, and the only
+# option that keeps the full documented fallback order.
+AUTO_MODEL_KEY = ""
+
+_EXTRA_MODELS: tuple[SelectableModel, ...] = (
+    SelectableModel(
+        key="groq:openai/gpt-oss-120b",
+        provider="groq",
+        model="openai/gpt-oss-120b",
+        label="Groq - GPT-OSS 120B",
+        note="Strong tool calling. Lower per-minute token cap than Llama 3.3.",
+    ),
+    SelectableModel(
+        key="groq:openai/gpt-oss-20b",
+        provider="groq",
+        model="openai/gpt-oss-20b",
+        label="Groq - GPT-OSS 20B",
+        note="Fastest. Good for quick edits, weaker on multi-step reasoning.",
+    ),
+    SelectableModel(
+        key="groq:qwen/qwen3.6-27b",
+        provider="groq",
+        model="qwen/qwen3.6-27b",
+        label="Groq - Qwen3.6 27B",
+        note="Alternative mid-size model.",
+    ),
+)
+
+
+def _build_model_choices() -> tuple[SelectableModel, ...]:
+    """Each active tier's own default, plus the curated alternates.
+
+    Derived from PROVIDER_CHAIN rather than hand-listed, so a parked tier never
+    appears in the picker and a re-enabled one appears without a second edit.
+    """
+    out: list[SelectableModel] = []
+    for cfg in PROVIDER_CHAIN:
+        out.append(
+            SelectableModel(
+                key=f"{cfg.name}:{cfg.model}",
+                provider=cfg.name,
+                model=cfg.model,
+                label=f"{cfg.label} - {cfg.model}",
+                note="This tier's default model.",
+            )
+        )
+    active = {c.name for c in PROVIDER_CHAIN}
+    out.extend(e for e in _EXTRA_MODELS if e.provider in active)
+    return tuple(out)
+
+
+CHAT_MODEL_CHOICES: tuple[SelectableModel, ...] = _build_model_choices()
+_CHOICES_BY_KEY: dict[str, SelectableModel] = {c.key: c for c in CHAT_MODEL_CHOICES}
+
+
+def resolve_model_choice(key: Optional[str]) -> Optional[SelectableModel]:
+    """Look up a picker key. None means "use the chain as configured".
+
+    Raises InvalidRequest for anything not on the allow-list -- deliberately
+    not a silent fallback to the default, because a user who picked a model and
+    silently got a different one has been lied to about who answered.
+    """
+    if key is None or key == AUTO_MODEL_KEY:
+        return None
+    if not isinstance(key, str):
+        raise InvalidRequest("'model' must be a string key from /chat/models.")
+    choice = _CHOICES_BY_KEY.get(key)
+    if choice is None:
+        raise InvalidRequest(
+            f"Unknown model {key!r}. Choose one of: "
+            f"{', '.join(sorted(_CHOICES_BY_KEY)) or '(none configured)'}, "
+            f"or omit the field to use the configured chain."
+        )
+    return choice
+
+
+def chain_for_choice(choice: Optional[SelectableModel]) -> list[ProviderConfig]:
+    """The chosen tier first (with the chosen model), the rest behind it."""
+    if choice is None:
+        return list(PROVIDER_CHAIN)
+    head = [
+        replace(c, model=choice.model)
+        for c in PROVIDER_CHAIN
+        if c.name == choice.provider
+    ]
+    tail = [c for c in PROVIDER_CHAIN if c.name != choice.provider]
+    return head + tail
+
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CAMPAIGNS_DIR = PROJECT_ROOT / "campaigns"
 
@@ -362,7 +498,9 @@ _HISTORY_FORMAT_VERSION = 1
 
 # Tools that change a clip on disk. Each one is followed by a Python compliance
 # check, no exceptions.
-MUTATING_TOOLS = frozenset({"recut", "update_captions", "update_audio", "adjust_pacing"})
+MUTATING_TOOLS = frozenset(
+    {"recut", "update_captions", "update_audio", "adjust_pacing", "set_framing"}
+)
 
 COMPLIANCE_TOOL = "check_requirement_compliance"
 
@@ -720,6 +858,39 @@ def _normalize_json_schema(node: Any) -> Any:
     return out
 
 
+def _allow_null(prop: Any) -> Any:
+    """Let an OPTIONAL property also accept an explicit JSON null.
+
+    Weaker free-tier models routinely spell "I am not setting this" as
+    `"start": null` rather than by omitting the key. Providers validate the
+    tool call against the schema we sent them, server-side, before we ever see
+    it -- so a bare `{"type": "number"}` turns that habit into a hard 400 that
+    kills the whole turn. Groq did exactly this on `recut`:
+    `'/start': expected number, but got null`.
+
+    Widening the schema is the honest fix rather than a workaround: null and
+    omitted genuinely mean the same thing for every optional argument in
+    `TOOL_SCHEMAS` (each maps to a handler default). `_drop_null_optionals`
+    then strips them at dispatch so the handler still sees "omitted", which is
+    what keeps a non-None default like `recut(snap=True)` intact.
+
+    REQUIRED properties are deliberately left alone -- for those, null is a
+    real error and must still be rejected rather than quietly swallowed.
+    """
+    if not isinstance(prop, dict):
+        return prop
+    out = dict(prop)
+    if "anyOf" in out:
+        variants = list(out["anyOf"])
+        if not any(v.get("type") == "null" for v in variants if isinstance(v, dict)):
+            variants.append({"type": "null"})
+        out["anyOf"] = variants
+    elif "type" in out:
+        kind = out.pop("type")
+        out["anyOf"] = [{"type": kind}, {"type": "null"}]
+    return out
+
+
 def to_openai_tools(schemas: Sequence[dict] = TOOL_SCHEMAS) -> list[dict]:
     """Derive OpenAI-style function schemas from the project's TOOL_SCHEMAS."""
     tools: list[dict] = []
@@ -727,6 +898,12 @@ def to_openai_tools(schemas: Sequence[dict] = TOOL_SCHEMAS) -> list[dict]:
         params = copy.deepcopy(schema.get("input_schema") or {})
         params.setdefault("type", "object")
         params.setdefault("properties", {})
+        params = _normalize_json_schema(params)
+        required = set(params.get("required") or ())
+        params["properties"] = {
+            name: (prop if name in required else _allow_null(prop))
+            for name, prop in (params.get("properties") or {}).items()
+        }
         tools.append(
             {
                 "type": "function",
@@ -735,7 +912,7 @@ def to_openai_tools(schemas: Sequence[dict] = TOOL_SCHEMAS) -> list[dict]:
                     # adjust_pacing scope limit -- lets the model over-promise.
                     "name": schema["name"],
                     "description": schema["description"],
-                    "parameters": _normalize_json_schema(params),
+                    "parameters": params,
                 },
             }
         )
@@ -808,6 +985,30 @@ def build_system_prompt(session: CampaignSession) -> str:
         "5. Clip ids look like 'candidate_01'. If the user is vague about which "
         "clip, ask rather than guessing.",
         "6. Be brief and concrete. Say what changed and what the check said.",
+        "7. Users describe symptoms, not tools. Translate before you call "
+        "anything:",
+        "   - 'cut off at the sides', 'the end screen/logo/text is chopped', "
+        "'it was landscape and is now too zoomed in' -> set_framing "
+        "(mode='fit'). This is FRAMING, not timing. Do not call recut for it.",
+        "   - 'too long', 'too short', 'tighten it' -> adjust_pacing.",
+        "   - 'start/end it somewhere else', 'begin at 0:42' -> recut, with "
+        "real seconds.",
+        "   - 'captions too small/late/wrong wording/wrong position' -> "
+        "update_captions.",
+        "   - 'different moment', 'what else is there' -> "
+        "list_alternate_moments first, then act on a real timestamp from it.",
+        "8. Never invent a timestamp. If you do not know where something is in "
+        "the source, call list_alternate_moments or ask -- do not guess a "
+        "number, and do not call a tool with empty or null arguments hoping it "
+        "will work out. Omit an argument you are not setting.",
+        "9. If nothing in your tool list can do what was asked, say so plainly "
+        "and describe what the tools can do instead. Do not call the nearest "
+        "tool as a substitute -- a real edit that was not asked for is worse "
+        "than an honest 'that is not built'.",
+        "",
+        "NOT BUILT. If the user asks for any of these, say so directly and do "
+        "not call a tool. Never imply a tool does one of them:",
+        *_not_built_lines(),
     ]
     if session.notes:
         lines += ["", "Notes about this campaign's data:"] + [
@@ -1365,6 +1566,33 @@ def resolve_campaign_dir(
 # --------------------------------------------------------------------------
 
 
+def _optional_params(tool_name: str) -> frozenset:
+    """Argument names a tool declares but does not require."""
+    for schema in TOOL_SCHEMAS:
+        if schema["name"] == tool_name:
+            params = schema.get("input_schema") or {}
+            return frozenset(params.get("properties") or ()) - frozenset(
+                params.get("required") or ()
+            )
+    return frozenset()
+
+
+def _drop_null_optionals(tool_name: str, args: dict) -> dict:
+    """Treat `"x": null` on an OPTIONAL argument as if `x` were omitted.
+
+    The counterpart to `_allow_null`. Passing the null straight through would
+    not be equivalent to omitting it: `recut(snap=True)` and every other
+    non-None default would be overwritten with None and evaluate falsey, so
+    "start at 12s" would silently also disable boundary snapping.
+
+    Scoped to optional arguments on purpose. A null in a REQUIRED slot is left
+    in place so the handler raises on it -- stripping it would turn a real
+    error into a confusing "missing argument" further down.
+    """
+    optional = _optional_params(tool_name)
+    return {k: v for k, v in args.items() if not (v is None and k in optional)}
+
+
 def build_dispatch(session: CampaignSession) -> dict[str, Callable[..., ToolResult]]:
     """Explicit name -> bound method table.
 
@@ -1377,6 +1605,7 @@ def build_dispatch(session: CampaignSession) -> dict[str, Callable[..., ToolResu
         "list_alternate_moments": session.list_alternate_moments,
         "update_captions": session.update_captions,
         "update_audio": session.update_audio,
+        "set_framing": session.set_framing,
         "adjust_pacing": session.adjust_pacing,
         COMPLIANCE_TOOL: session.check_requirement_compliance,
     }
@@ -2455,7 +2684,11 @@ class ChatEngine:
             return self._tool_message(
                 call_id, {"ok": False, "tool": name, "error": record.error}
             )
+        # Recorded as the model sent it -- the record is evidence, so it shows
+        # the real call including any nulls. What the handler receives is the
+        # cleaned version.
         record.arguments = args
+        args = _drop_null_optionals(name, args)
 
         handler = self.dispatch.get(name)
         if handler is None:
@@ -2782,6 +3015,7 @@ def run_chat_turn(
     client: Any = None,
     reset_chat_history: bool = False,
     reset: Optional[bool] = None,
+    model: Optional[str] = None,
 ) -> ChatTurnResult:
     """One user turn, end to end. This is what the endpoint calls.
 
@@ -2810,6 +3044,10 @@ def run_chat_turn(
             )
         reset_chat_history = bool(reset_chat_history or reset)
 
+    # Validated BEFORE the campaign lock and before any work: an unknown key is
+    # the caller's mistake, and there is nothing to undo if we reject it here.
+    choice = resolve_model_choice(model)
+
     campaign_dir = resolve_campaign_dir(campaign_id, campaigns_dir)
     with campaign_lock(campaign_id):
         session = open_session(campaign_dir)
@@ -2817,7 +3055,18 @@ def run_chat_turn(
         if reset_chat_history:
             history.clear()
             history.load_note = None
-        engine = ChatEngine(session, history, client)
+        if choice is None:
+            engine = ChatEngine(session, history, client)
+        else:
+            # The chosen tier leads; the rest of the chain stays behind it, so
+            # an explicit pick does not cost the user their fallback.
+            engine = ChatEngine(
+                session,
+                history,
+                client,
+                chain=chain_for_choice(choice),
+                model=choice.model,
+            )
         return engine.run_turn(user_message, campaign_id=campaign_id)
 
 

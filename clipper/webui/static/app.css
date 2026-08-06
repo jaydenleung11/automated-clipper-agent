@@ -449,6 +449,22 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
 .chat-form .reset input { margin-top: 2px; }
 .chat-form button { flex: 0 0 auto; margin-left: auto; padding: 12px 26px;
                     font-size: 12px; }
+/* Model picker + Send share the bottom-right corner of the composer. The
+   choice applies to the turn about to be sent, so it sits beside the button
+   that sends it. `margin-left: auto` moves to this wrapper — leaving it on the
+   button would push Send away from the picker inside its own row. */
+.chat-actions { flex: 0 1 auto; margin-left: auto; display: flex;
+                flex-wrap: wrap; align-items: center; justify-content: flex-end;
+                gap: 12px; }
+.chat-form .chat-actions button { margin-left: 0; }
+.model-picker { display: flex; align-items: center; gap: 8px; }
+.model-picker label { font-family: var(--mono); font-size: 11px;
+  letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted);
+  white-space: nowrap; }
+/* `width: auto` overrides the global sized-control rule: a full-width select
+   here would shove Send onto its own line in the sidebar's narrow column. */
+.model-picker select { width: auto; max-width: 230px; font-size: 12px; }
+.model-picker select option:disabled { color: var(--muted); }
 .provider-banner { margin-top: 0; margin-bottom: 10px; }
 .provider-banner:empty { display: none; margin-bottom: 0; }
 .toolcall { font-family: var(--mono); font-size: 11px; border-top: var(--hair);

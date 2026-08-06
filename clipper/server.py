@@ -22,8 +22,24 @@ Request body (JSON)
 -------------------
     {
       "message": "make candidate_01 a bit tighter",   # required, non-empty
-      "reset_chat_history": false                      # optional, default false
+      "reset_chat_history": false,                     # optional, default false
+      "model": "groq:openai/gpt-oss-120b"              # optional, default ""
     }
+
+`model` picks which tier and model answer this turn. It is a KEY from
+`GET /chat/models`, never a raw model id: the endpoint validates it against an
+allow-list, so no caller-supplied string reaches a provider. An unknown key is
+a 422 rather than a silent fall back to the default -- a user who chose a model
+and got a different one without being told has been misinformed about who
+answered. Omit it (or send "") to use the configured chain unchanged.
+
+The chosen tier leads the chain and the remaining tiers stay behind it, so
+picking a model keeps the fallback. `provider`/`provider_fallback` still
+describe who ACTUALLY answered, compared against the head of the chain in use.
+
+    GET /chat/models -> {"models": [{"key", "provider", "model", "label",
+    "note"}], "default": ""} -- the allow-list the picker renders, derived from
+    the active provider chain, so a parked tier never appears.
 
 `reset_chat_history: true` clears THIS CAMPAIGN'S CONVERSATION -- the
 `chat_history.json` written by `ChatHistoryStore` -- before the turn runs. It
@@ -324,6 +340,30 @@ def health() -> dict:
     }
 
 
+@app.get("/chat/models")
+def chat_models() -> dict:
+    """The allow-list the chat model picker renders.
+
+    Declared BEFORE `/chat/{campaign_id}` so the literal path wins: registered
+    after it, "models" would be captured as a campaign id and 422 on
+    validation.
+
+    `configured` says whether that tier has a key. Unconfigured tiers are still
+    listed rather than hidden, so a user who picks one gets told what to fix
+    instead of wondering why an option vanished.
+    """
+    keyed = {
+        p.name: provider_key_present(p) for p in PROVIDER_CHAIN
+    }
+    return {
+        "default": llm_client.AUTO_MODEL_KEY,
+        "models": [
+            dict(c.to_dict(), configured=keyed.get(c.provider, False))
+            for c in llm_client.CHAT_MODEL_CHOICES
+        ],
+    }
+
+
 @app.get("/campaigns")
 def campaigns() -> dict:
     root = DEFAULT_CAMPAIGNS_DIR
@@ -365,6 +405,15 @@ async def chat(campaign_id: str, request: Request) -> Any:
             422, "invalid_request", "'reset_chat_history' must be a boolean."
         )
 
+    # Validated by run_chat_turn against the allow-list; only the type is
+    # checked here so a non-string fails with the same vocabulary as the rest
+    # of this endpoint rather than deeper in the chain.
+    selected_model = body.get("model", None)
+    if selected_model is not None and not isinstance(selected_model, str):
+        return _error(
+            422, "invalid_request", "'model' must be a string key from /chat/models."
+        )
+
     legacy_reset = body.get("reset", None)
     if legacy_reset is not None and not isinstance(legacy_reset, bool):
         return _error(422, "invalid_request", "'reset' must be a boolean.")
@@ -388,6 +437,7 @@ async def chat(campaign_id: str, request: Request) -> Any:
             campaigns_dir=DEFAULT_CAMPAIGNS_DIR,
             reset_chat_history=reset_chat_history,
             reset=legacy_reset,
+            model=selected_model,
         )
     except ChatError as exc:
         return _error_from(exc, exc.status_code, exc.code, str(exc))
