@@ -340,6 +340,46 @@ list is static per process, and `tests/test_dashboard.py` vets every fetch
 target in `app.js` by source text. `GET /chat/models` is declared BEFORE
 `/chat/{campaign_id}` or "models" parses as a campaign id.
 
+## Deleting a campaign
+
+The campaign list is derived from the filesystem on every request
+(`dashboard.discover()`, no caching), so **deleting a folder in File Explorer
+removes it from the site** with no extra step. The UI action exists for
+convenience and for the size/contents warning, not because the filesystem
+needed a sync.
+
+`clipper/recycle.py` sends to the **Recycle Bin** via `SHFileOperationW`
+(ctypes, no new dependency — `requirements.txt` is a curated list and
+`send2trash` did not earn a place in it for a local Windows tool). It refuses
+rather than guessing: a missing path, a non-Windows platform, a non-zero return
+code, an aborted operation, or a path still on disk after a "successful" call
+all raise, and **it never falls back to a permanent delete**.
+
+Read `FOF_ALLOWUNDO` as a request, not a guarantee: Windows deletes permanently
+anyway when the bin is disabled for the drive, or the folder is on a network or
+removable volume. Undetectable in advance, so the panel says so rather than
+promising an undo it cannot deliver.
+
+Two scopes, because they carry different risk, and they must stay separate:
+
+- **`scope=output`** removes `output/` only — clips, reports, chat history, all
+  reproducible from the CLI. One checkbox.
+- **`scope=campaign`** removes the folder *including source footage the user
+  supplied*, which this tool can never re-fetch (it never downloads anything).
+  Requires **typing the campaign id**. The typed confirmation is the real
+  protection; the Recycle Bin is the net under it. Do not soften this to a
+  checkbox.
+
+POST only — a GET that deletes is one prefetch or crawler away from destroying
+a folder nobody chose to destroy. The id goes through `resolve_campaign` (the
+frozen contract's own validator), and the resolved path is then re-checked to
+be a direct child of the campaigns directory. That second check is redundant on
+purpose: this is the one route where being wrong costs the user their footage.
+
+Delete is offered on the broken-campaign page too, inline — that is the kind
+people most want to remove, and it has no tab strip to hold the control.
+Both confirmation guards are mutation-tested.
+
 ## Optional tool arguments accept an explicit `null` — both halves, or neither
 
 Weaker free-tier models spell "I am not setting this" as `"start": null`

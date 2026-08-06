@@ -82,7 +82,7 @@ from fastapi.responses import (
     Response,
 )
 
-from . import llm_client
+from . import llm_client, recycle
 from .brief import parse_brief
 from .errors import BriefError
 from .media import ffprobe_path
@@ -1103,6 +1103,123 @@ def _chat_sidebar_html(campaign_id: str, clip_id: str = "") -> str:
     )
 
 
+def _folder_summary(root: Path) -> tuple[int, int]:
+    """(file count, total bytes) under `root`. Symlinks are counted, not followed."""
+    count = 0
+    total = 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        count += 1
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
+    return count, total
+
+
+def _human_size(n: int) -> str:
+    step = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if step < 1024 or unit == "GB":
+            return f"{step:.0f} {unit}" if unit == "B" else f"{step:.1f} {unit}"
+        step /= 1024
+    return f"{step:.1f} GB"
+
+
+def _source_files(campaign_dir: Path) -> list[Path]:
+    """Media the USER put here, i.e. everything that is not generated output.
+
+    Deliberately errs toward listing too much: this drives the "you are about
+    to delete these" warning, where naming a file that turns out to be
+    disposable is harmless and omitting one the user cannot replace is not.
+    """
+    skip = {"brief.md", "platform.txt", "notes.md"}
+    return sorted(
+        p
+        for p in campaign_dir.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.name not in skip
+    )
+
+
+def _danger_zone_html(campaign_id: str, campaign_dir: Path) -> str:
+    """Two separate delete actions, because they carry different risk.
+
+    "Delete generated output" removes only `output/` -- clips, reports, chat
+    history. Everything there is reproducible by re-running the CLI, so it asks
+    for one checkbox.
+
+    "Delete entire campaign" removes the folder, INCLUDING source footage the
+    user supplied, which may be the only copy of something they downloaded by
+    hand. That one names the files by name, shows the total size, and requires
+    typing the campaign id -- a checkbox is too easy to tick past.
+
+    Both route through the Recycle Bin (`clipper.recycle`). The panel says so,
+    and says plainly where that guarantee does not hold, rather than promising
+    an undo Windows may not actually provide.
+    """
+    out_dir = campaign_dir / "output"
+    out_bits = ""
+    if out_dir.is_dir():
+        n, size = _folder_summary(out_dir)
+        out_bits = f" &mdash; currently {n} file(s), {esc(_human_size(size))}"
+
+    sources = _source_files(campaign_dir)
+    if sources:
+        listed = "".join(
+            f"<li><code>{esc(p.name)}</code> "
+            f'<span class="hint">{esc(_human_size(p.stat().st_size))}</span></li>'
+            for p in sources[:8]
+        )
+        if len(sources) > 8:
+            listed += f'<li class="hint">&hellip; and {len(sources) - 8} more</li>'
+        source_warning = (
+            "<p>This also deletes the source footage you supplied, which this "
+            "tool cannot get back for you &mdash; it never downloads anything:</p>"
+            f'<ul class="source-list">{listed}</ul>'
+        )
+    else:
+        source_warning = "<p>No source files found directly in this folder.</p>"
+
+    total_n, total_size = _folder_summary(campaign_dir)
+
+    return (
+        '<section class="card danger-zone" id="danger-zone">'
+        "<h2>Delete this campaign</h2>"
+        '<form method="post" class="danger-form" '
+        f'action="/ui/campaigns/{esc(campaign_id)}/delete">'
+        '<input type="hidden" name="scope" value="output">'
+        f"<h3>Delete generated output{out_bits}</h3>"
+        "<p>Removes <code>output/</code> &mdash; rendered clips, "
+        "<code>candidates.json</code>, reports and this campaign's chat "
+        "history. Keeps <code>brief.md</code> and your source footage, so you "
+        f"can regenerate with <code>python clipper.py run {esc(campaign_dir)}"
+        "</code>.</p>"
+        '<label class="danger-confirm"><input type="checkbox" name="confirm_output" '
+        'value="yes" required> Yes, delete the generated output</label>'
+        '<button type="submit" class="btn-danger">Delete generated output</button>'
+        "</form>"
+        '<form method="post" class="danger-form danger-form-hard" '
+        f'action="/ui/campaigns/{esc(campaign_id)}/delete">'
+        '<input type="hidden" name="scope" value="campaign">'
+        f"<h3>Delete the entire campaign &mdash; {total_n} file(s), "
+        f"{esc(_human_size(total_size))}</h3>"
+        f"{source_warning}"
+        f'<label for="confirm-id">Type <code>{esc(campaign_id)}</code> to confirm'
+        "</label>"
+        '<input type="text" id="confirm-id" name="confirm_id" required '
+        'autocomplete="off" spellcheck="false" placeholder="campaign id">'
+        '<button type="submit" class="btn-danger">Delete entire campaign</button>'
+        "</form>"
+        '<p class="hint">Both actions move files to the <strong>Recycle Bin</strong>, '
+        "so you can restore them. Windows deletes permanently instead if the "
+        "Recycle Bin is turned off for the drive, or the folder sits on a "
+        "network or removable drive &mdash; that is Windows' behaviour and this "
+        "tool cannot override it.</p>"
+        "</section>"
+    )
+
+
 def _model_picker_html() -> str:
     """The "who answers" control, bottom-right under the composer.
 
@@ -1885,6 +2002,100 @@ async def campaign_add_sources(campaign_id: str, request: Request) -> Response:
     )
 
 
+@router.post("/ui/campaigns/{campaign_id}/delete", include_in_schema=False)
+async def campaign_delete(campaign_id: str, request: Request) -> Response:
+    """Recycle a campaign's generated output, or the whole campaign folder.
+
+    POST only, and never reachable by a link: a GET that deletes is one
+    prefetch or one crawler away from destroying a folder nobody chose to
+    destroy.
+
+    The id goes through `resolve_campaign`, the same validator the frozen chat
+    contract uses, so `..`, path separators and anything outside the campaigns
+    directory are refused before a single file is touched. The path handed to
+    the recycler is then re-checked to be a DIRECT CHILD of that directory --
+    redundant with the validator on purpose, because this is the one route
+    where being wrong costs the user their footage.
+
+    `scope=campaign` additionally requires the typed id to match. That is the
+    real protection; the Recycle Bin is the net under it.
+    """
+    try:
+        campaign_dir = resolve_campaign(campaign_id)
+    except llm_client.InvalidRequest as exc:
+        return error_page(422, "Invalid campaign id", str(exc))
+    except llm_client.CampaignNotFound as exc:
+        return error_page(404, "Campaign not found", str(exc))
+
+    form = await form_values(request)
+    scope = (form.get("scope") or "").strip()
+
+    if scope == "output":
+        if (form.get("confirm_output") or "").strip() != "yes":
+            return error_page(
+                422,
+                "Nothing was deleted",
+                "The confirmation box was not ticked, so no files were "
+                "touched. Tick it and submit again if you meant to.",
+            )
+        target = campaign_dir / "output"
+        if not target.is_dir():
+            return error_page(
+                422,
+                "Nothing to delete",
+                f"{campaign_dir} has no output/ folder, so there is no "
+                f"generated output to remove.",
+            )
+        back = f"/ui/campaigns/{campaign_id}"
+        what = "generated output"
+
+    elif scope == "campaign":
+        typed = (form.get("confirm_id") or "").strip()
+        if typed != campaign_id:
+            return error_page(
+                422,
+                "Nothing was deleted",
+                f"The confirmation did not match. You typed {typed!r}; this "
+                f"campaign's id is {campaign_id!r}. No files were touched.",
+            )
+        target = campaign_dir
+        back = "/ui/campaigns"
+        what = "campaign"
+
+    else:
+        return error_page(
+            422,
+            "Unknown delete scope",
+            f"scope must be 'output' or 'campaign', got {scope!r}. Nothing "
+            f"was deleted.",
+        )
+
+    # Second, independent check on the resolved path. `resolve_campaign`
+    # already guarantees this; if these two ever disagree, the safe reading is
+    # that something is wrong and nothing should be deleted.
+    root = campaigns_dir().resolve()
+    resolved = target.resolve()
+    if root not in resolved.parents:
+        return error_page(
+            422,
+            "Refusing to delete",
+            f"{resolved} is not inside {root}. Nothing was deleted.",
+        )
+
+    try:
+        recycle.send_to_recycle_bin(resolved)
+    except recycle.RecycleError as exc:
+        return error_page(500, "Delete failed", str(exc))
+
+    notice = (
+        f"Moved this campaign's {what} to the Recycle Bin ({resolved}). "
+        f"Restore it from there if that was a mistake."
+    )
+    return RedirectResponse(
+        f"{back}?notice=" + urllib.parse.quote(notice), status_code=303
+    )
+
+
 @router.get(
     "/ui/campaigns/{campaign_id}/compare",
     response_class=HTMLResponse,
@@ -1983,6 +2194,11 @@ def campaign_page(campaign_id: str, fragment: int = 0, notice: str = "") -> HTML
                 '<section class="card error-card">'
                 "<h2>Why this campaign is not ready</h2>"
                 f'<pre class="problem">{esc(view.problem)}</pre></section>'
+                # A broken campaign is the one people most want to get rid of,
+                # and it has no tab strip to hide the control in -- so delete
+                # is offered inline here rather than being reachable only from
+                # a page that renders correctly.
+                + _danger_zone_html(view.campaign_id, campaign_dir)
             ),
             # There is no composer on this page. A swap that arrives here while
             # one IS mounted must do a full navigation instead of leaving a chat
@@ -2048,12 +2264,16 @@ def campaign_page(campaign_id: str, fragment: int = 0, notice: str = "") -> HTML
 
     # Clips is the DEFAULT tab on purpose: it is the panel carrying per-clip
     # compliance badges, so it is the one that must be visible without a click.
+    # Delete gets its own tab rather than a corner of another panel: it is the
+    # one irreversible action on this page, and it should take a deliberate
+    # click to even look at.
     tabs, panels = _tabs_html(
         "campaign",
         [
             ("clips", "Clips", clips_panel),
             ("brief", "Brief & REQUIRED elements", brief_panel),
             ("checklist", "Pre-submission checklist", _manual_checklist_html()),
+            ("delete", "Delete", _danger_zone_html(view.campaign_id, campaign_dir)),
         ],
     )
 

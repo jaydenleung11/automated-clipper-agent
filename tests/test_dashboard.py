@@ -1673,6 +1673,77 @@ if client is not None:
            "pushState pushes EXACTLY the href the link named, so the URL always "
            "matches what the server would render for it")
 
+    # ---- deleting a campaign ------------------------------------------------
+    #
+    # The one irreversible action in the UI, so the guards get tested before
+    # the happy path: each of these must leave every file exactly where it was.
+    # A throwaway campaign, never the fixture the rest of the suite relies on.
+    def _make_doomed(cid):
+        d = CAMPAIGNS / cid
+        (d / "output").mkdir(parents=True)
+        (d / "brief.md").write_text(
+            "# Campaign Brief\n## Basics\n- **Campaign name:** Doomed\n",
+            encoding="utf-8",
+        )
+        (d / "footage.mp4").write_bytes(b"\x00" * 1024)
+        (d / "output" / "candidates.json").write_text("{}", encoding="utf-8")
+        return d
+
+    _doomed = _make_doomed("doomed-camp")
+    for _label, _payload in [
+        ("a mistyped confirmation", {"scope": "campaign", "confirm_id": "nope"}),
+        ("an empty confirmation", {"scope": "campaign", "confirm_id": ""}),
+        ("an unticked checkbox", {"scope": "output"}),
+        ("an unknown scope", {"scope": "everything", "confirm_id": "doomed-camp"}),
+    ]:
+        r = client.post("/ui/campaigns/doomed-camp/delete", data=_payload,
+                        follow_redirects=False)
+        expect(r.status_code == 422 and _doomed.is_dir()
+               and (_doomed / "footage.mp4").is_file(),
+               f"{_label} deletes NOTHING and says so ({r.status_code})")
+
+    # Deleting is POST-only: a GET that destroys a folder is one prefetch away
+    # from destroying one nobody chose to destroy.
+    r = client.get("/ui/campaigns/doomed-camp/delete", follow_redirects=False)
+    expect(r.status_code in (404, 405) and _doomed.is_dir(),
+           f"GET cannot delete ({r.status_code})")
+
+    # Output-only keeps everything the user cannot regenerate.
+    r = client.post("/ui/campaigns/doomed-camp/delete",
+                    data={"scope": "output", "confirm_output": "yes"},
+                    follow_redirects=False)
+    expect(r.status_code == 303, f"deleting output redirects ({r.status_code})")
+    expect(not (_doomed / "output").exists(), "output/ is gone")
+    expect((_doomed / "brief.md").is_file()
+           and (_doomed / "footage.mp4").is_file(),
+           "deleting output keeps brief.md AND the user's source footage -- "
+           "the whole point of it being a separate action")
+
+    # The full delete, and the campaign really leaves the listing afterwards.
+    r = client.post("/ui/campaigns/doomed-camp/delete",
+                    data={"scope": "campaign", "confirm_id": "doomed-camp"},
+                    follow_redirects=False)
+    expect(r.status_code == 303, f"deleting the campaign redirects ({r.status_code})")
+    expect(r.headers.get("location", "").startswith("/ui/campaigns?notice="),
+           "...back to the list, with a notice saying where the files went")
+    expect(not _doomed.exists(), "the campaign folder is gone from disk")
+    expect("doomed-camp" not in {p.name for p in dashboard.discover()},
+           "and gone from discover(), so the site stops listing it")
+
+    # The danger zone has to be REACHABLE on a broken campaign -- that is the
+    # kind you most want to delete, and it has no tab strip to hold it.
+    _broken = CAMPAIGNS / "broken-camp"
+    _broken.mkdir()
+    (_broken / "brief.md").write_text("not a real brief", encoding="utf-8")
+    r = client.get("/ui/campaigns/broken-camp")
+    expect(r.status_code == 200 and 'id="danger-zone"' in r.text,
+           "a campaign too broken to open still offers delete")
+    r = client.post("/ui/campaigns/broken-camp/delete",
+                    data={"scope": "campaign", "confirm_id": "broken-camp"},
+                    follow_redirects=False)
+    expect(r.status_code == 303 and not _broken.exists(),
+           f"...and it actually deletes ({r.status_code})")
+
     # ---- the fragment route -------------------------------------------------
     frag_campaign = client.get(f"/ui/campaigns/{CAMPAIGN_ID}?fragment=1")
     frag_clip = client.get(f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01?fragment=1")

@@ -465,6 +465,31 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
    here would shove Send onto its own line in the sidebar's narrow column. */
 .model-picker select { width: auto; max-width: 230px; font-size: 12px; }
 .model-picker select option:disabled { color: var(--muted); }
+/* ---- delete. Styled to look like what it is. ---------------------------- */
+
+/* The two forms are separated by a rule, not just spacing: "delete output"
+   and "delete everything" must never read as one control with two buttons. */
+.danger-zone .danger-form { border-top: var(--hair); padding-top: 16px;
+                            margin-top: 16px; }
+.danger-zone .danger-form:first-of-type { border-top: 0; padding-top: 0;
+                                          margin-top: 0; }
+.danger-zone h3 { font-size: 13px; margin: 0 0 6px; }
+.danger-zone .source-list { margin: 8px 0 12px; padding-left: 20px;
+                            font-family: var(--mono); font-size: 12px; }
+.danger-zone .source-list .hint { font-family: var(--sans); }
+.danger-confirm { display: flex; align-items: flex-start; gap: 9px;
+                  font-size: 12px; line-height: 1.4; margin: 10px 0;
+                  color: var(--muted); }
+.danger-form label[for="confirm-id"] { display: block; font-size: 12px;
+                                       margin: 10px 0 4px; }
+.danger-form input[type="text"] { max-width: 320px; font-family: var(--mono); }
+/* The irreversible half is boxed and tinted so it cannot be mistaken for the
+   recoverable one directly above it. */
+.danger-form-hard { border-left: 4px solid var(--fail); padding-left: 14px; }
+.btn-danger { margin-top: 10px; border-color: var(--fail);
+              color: var(--fail); background: var(--paper); }
+.btn-danger:hover { background: var(--fail); color: var(--paper); }
+
 .provider-banner { margin-top: 0; margin-bottom: 10px; }
 .provider-banner:empty { display: none; margin-bottom: 0; }
 .toolcall { font-family: var(--mono); font-size: 11px; border-top: var(--hair);
