@@ -675,11 +675,22 @@ class CampaignSession:
             audio_source = None
             text_burned = None
 
-        # Narrated individually: each of these decodes part of the clip, so
-        # together they are several seconds that used to pass in silence.
-        # These say which check is RUNNING and never how it came out -- the
-        # verdict has exactly one renderer and this is not it.
-        self._emit("brief_check", clip_id=clip_id)
+        # A mutating turn verifies TWICE, on purpose: once here with the fresh
+        # RenderResult, and once again when the chat engine runs its mandatory
+        # post-edit guardrail check, which re-probes the file on disk rather
+        # than trusting what the tool just claimed. That second pass is the
+        # guardrail and is not up for optimising.
+        #
+        # It does mean the same steps narrate twice, which read as a glitch --
+        # sharpness, audio, then "checking the brief" again. `render is None`
+        # already distinguishes them (only the re-check arrives without one),
+        # so the second pass collapses to a single honest line instead of
+        # replaying a sequence the user just watched.
+        rechecking = render is None
+        if rechecking:
+            self._emit("recheck", clip_id=clip_id)
+        else:
+            self._emit("brief_check", clip_id=clip_id)
         report = check_compliance(
             self.brief,
             clip,
@@ -694,8 +705,14 @@ class CampaignSession:
                 quality = inspect_clip(
                     clip,
                     info,
-                    on_step=lambda name: self._emit(
-                        "quality", clip_id=clip_id, check=name
+                    # Silent on the re-check: these ran seconds ago and
+                    # narrating them twice says nothing new. The work still
+                    # happens -- the single "re-checking" line above covers it
+                    # honestly rather than hiding it.
+                    on_step=None if rechecking else (
+                        lambda name: self._emit(
+                            "quality", clip_id=clip_id, check=name
+                        )
                     ),
                 )
             except Exception:  # noqa: BLE001 - quality is advisory, never blocking

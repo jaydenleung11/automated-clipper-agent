@@ -414,6 +414,9 @@ function progressLabel(ev) {
     return (ev.ran ? "Ran " : "Could not run ") + ev.tool +
       (ev.clip_id ? " on " + ev.clip_id : "");
   }
+  // "checking" is no longer emitted -- the guardrail pass names itself as the
+  // `recheck` step below. Kept handled so an older server still renders it
+  // rather than dropping a silent blank line into the log.
   if (ev.event === "checking") {
     return "Finishing up on " + (ev.clip_id || "the clip") + "...";
   }
@@ -433,6 +436,12 @@ function progressLabel(ev) {
     if (ev.step === "swapping") return "Swapping in the new render...";
     if (ev.step === "brief_check") {
       return "Checking " + clip + " against the brief's REQUIRED elements...";
+    }
+    // The guardrail's own pass: it re-probes the file on disk rather than
+    // trusting what the edit reported. One line, because it repeats work the
+    // user just watched -- but it is named, not hidden.
+    if (ev.step === "recheck") {
+      return "Independently re-checking " + clip + " on disk...";
     }
     if (ev.step === "quality") {
       // Each of these decodes part of the clip, which is why they are worth

@@ -2774,8 +2774,10 @@ class ChatEngine:
         self._emit(
             "tool_done", tool=name, clip_id=record.clip_id, ran=bool(tool_result.ok)
         )
-        if record.mutating:
-            self._emit("checking", tool=name, clip_id=record.clip_id)
+        # No "checking" event here. The guardrail pass that follows narrates
+        # itself from inside `verify()` as `recheck`, at the same instant and
+        # in more accurate words -- emitting both produced two lines for one
+        # thing. One source per line.
 
         payload = tool_result.to_dict()
 
