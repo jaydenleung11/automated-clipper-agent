@@ -459,6 +459,20 @@ function liveLog(box, turns) {
   box.appendChild(log);
   let pending = null;
   let pendingKey = null;
+  let pendingBase = "";
+  let startedAt = 0;
+
+  // A step that is genuinely slow -- a model round-trip on the Ollama tier is
+  // allowed 180s -- would otherwise pulse with no sign of progress, which is
+  // indistinguishable from a hang. The counter appears only after a few
+  // seconds, so quick steps stay clean.
+  function paint() {
+    if (!pending) return;
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    pending.textContent = pendingBase + (secs >= 3 ? "  " + secs + "s" : "");
+  }
+  const ticker = setInterval(paint, 1000);
+
   return {
     push: function (ev) {
       const text = progressLabel(ev);
@@ -474,18 +488,23 @@ function liveLog(box, turns) {
         ? "step:" + ev.step + (ev.check ? ":" + ev.check : "")
         : ev.event;
       if (pending && key === pendingKey) {
-        pending.textContent = text;
+        pendingBase = text;
+        paint();
         return;
       }
       // The previous line is settled the moment the next thing starts, so the
-      // list reads as completed steps plus one in flight.
+      // list reads as completed steps plus one in flight. Its elapsed time is
+      // left on it: how long each step took is the useful part afterwards.
       if (pending) pending.classList.add("done");
+      pendingBase = text;
+      startedAt = Date.now();
       pending = el("div", "activity-line", text);
       pendingKey = key;
       log.appendChild(pending);
       turns.scrollTop = turns.scrollHeight;
     },
     finish: function () {
+      clearInterval(ticker);
       if (pending) pending.classList.add("done");
       // Deliberately NOT removed: the point of the change was that the
       // narration vanished before it could be read. It stays as a record of
