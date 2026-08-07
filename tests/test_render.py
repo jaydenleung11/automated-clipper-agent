@@ -226,6 +226,61 @@ expect(r.compliant, "MANUAL items are not violations, but stay unticked")
 r = check_compliance(make_brief(), tmp / "missing.mp4", info=None)
 expect(not r.compliant, "missing file fails without needing ffmpeg")
 
+print("\n=== quality inspection narrates its own checks ===")
+# inspect_clip runs several ffmpeg-backed checks; each is named before it runs
+# so a caller can show which is in flight. The names are a CONTRACT with
+# app.js's label map -- an unlabelled one renders as a blank line, so the set
+# is pinned here rather than left to drift.
+from clipper.quality import inspect_clip  # noqa: E402
+
+from clipper.media import ffmpeg_path as _qual_ffmpeg  # noqa: E402
+from clipper.media import run as _qual_run  # noqa: E402
+
+_QUALITY_STEPS = {"sharpness", "audio", "black_frames"}
+
+# A tiny real clip WITH an audio track: the audio check needs one, and a
+# silent file would exercise a different branch than a rendered clip does.
+_ff_for_quality = _qual_ffmpeg()
+_quality_clip = tmp / "quality_probe.mp4"
+if _ff_for_quality:
+    _qual_run([
+        _ff_for_quality, "-hide_banner", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
+        "-c:a", "aac", "-shortest", str(_quality_clip),
+    ], timeout=120)
+
+_JS = (Path(__file__).resolve().parent.parent / "clipper" / "webui" / "static"
+       / "app.js").read_text(encoding="utf-8")
+for _name in _QUALITY_STEPS:
+    expect(f"{_name}:" in _JS,
+           f"app.js has a label for the {_name!r} check -- an unlabelled step "
+           f"renders as a blank line in the activity log")
+
+if not _ff_for_quality:
+    print("SKIP: ffmpeg not on PATH")
+else:
+    _steps = []
+    try:
+        inspect_clip(_quality_clip, None, on_step=_steps.append)
+    except Exception as _exc:  # noqa: BLE001 - reported, never skipped
+        expect(False, f"inspect_clip ran ({type(_exc).__name__}: {_exc})")
+    expect(set(_steps) == _QUALITY_STEPS,
+           f"every check announces itself, and announces nothing that is not "
+           f"a real check (got {_steps})")
+    expect(len(_steps) == len(set(_steps)),
+           "each check announces itself exactly once")
+
+    # A listener that raises must not cost the user their quality report --
+    # the report is advisory, but losing it to a broken progress display would
+    # be a bug in the display, not the report.
+    def _angry_step(_name):
+        raise RuntimeError("listener exploded")
+    _rep = inspect_clip(_quality_clip, None, on_step=_angry_step)
+    expect(_rep is not None and _rep.checks,
+           "a listener raising on every step still returns a full report")
+
 print("\n=== ffmpeg progress reporting ===")
 # run_with_progress takes the Popen path; run() does not. The two things that
 # would silently break: percent going wrong, and a FAILING encode losing its

@@ -431,6 +431,20 @@ function progressLabel(ev) {
         pct;
     }
     if (ev.step === "swapping") return "Swapping in the new render...";
+    if (ev.step === "brief_check") {
+      return "Checking " + clip + " against the brief's REQUIRED elements...";
+    }
+    if (ev.step === "quality") {
+      // Each of these decodes part of the clip, which is why they are worth
+      // naming separately. Wording stays neutral: this says what is being
+      // measured, never what the measurement came out as.
+      const what = {
+        sharpness: "Measuring sharpness...",
+        audio: "Measuring audio levels...",
+        black_frames: "Scanning for black frames..."
+      }[ev.check];
+      return what || "";
+    }
     if (ev.step === "verifying") {
       return "Probing " + clip + " and checking it against the brief...";
     }
@@ -452,7 +466,13 @@ function liveLog(box, turns) {
       // ffmpeg reports every percent, so a render would otherwise append ~100
       // near-identical lines. Consecutive frames describing the SAME step
       // rewrite the line in place; only a genuinely new step appends.
-      const key = ev.event === "step" ? "step:" + ev.step : ev.event;
+      // `check` is part of the key so the three quality inspections stay three
+      // separate lines. Without it they share step:"quality" and would collapse
+      // into one rewriting line -- the collapsing is meant for the render's
+      // percent ticks, which are the same step reported repeatedly.
+      const key = ev.event === "step"
+        ? "step:" + ev.step + (ev.check ? ":" + ev.check : "")
+        : ev.event;
       if (pending && key === pendingKey) {
         pending.textContent = text;
         return;

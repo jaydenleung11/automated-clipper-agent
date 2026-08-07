@@ -598,10 +598,9 @@ class CampaignSession:
         edit.last_required_text_burned = render.required_text_burned
         edit.last_audio_source = render.audio_source
 
-        # An ffprobe of the finished file, the deterministic brief check, and
-        # the quality inspection all happen inside verify() -- one more silent
-        # pause after the encode, so it gets its own line.
-        self._emit("verifying", clip_id=edit.clip_id)
+        # verify() narrates its own sub-steps (the brief check, then each
+        # quality inspection), so there is no coarse "verifying" line here --
+        # it would just sit above four more specific ones saying less.
         report, quality = self.verify(edit.clip_id, render=render)
         violations = [r.element for r in report.failures]
 
@@ -676,6 +675,11 @@ class CampaignSession:
             audio_source = None
             text_burned = None
 
+        # Narrated individually: each of these decodes part of the clip, so
+        # together they are several seconds that used to pass in silence.
+        # These say which check is RUNNING and never how it came out -- the
+        # verdict has exactly one renderer and this is not it.
+        self._emit("brief_check", clip_id=clip_id)
         report = check_compliance(
             self.brief,
             clip,
@@ -687,7 +691,13 @@ class CampaignSession:
         quality: Optional[QualityReport] = None
         if clip.is_file():
             try:
-                quality = inspect_clip(clip, info)
+                quality = inspect_clip(
+                    clip,
+                    info,
+                    on_step=lambda name: self._emit(
+                        "quality", clip_id=clip_id, check=name
+                    ),
+                )
             except Exception:  # noqa: BLE001 - quality is advisory, never blocking
                 quality = None
         return report, quality

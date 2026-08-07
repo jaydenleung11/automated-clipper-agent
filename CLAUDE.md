@@ -385,6 +385,13 @@ one to completion first is the classic pipe deadlock. Percent is capped at 99
 (100 while it is still muxing reads as a hang) and `_raise_failed` is shared,
 so a failure — including the pointer strip — reads identically either way.
 
+`verify()` narrates its own sub-steps too — the brief check, then each quality
+inspection (`sharpness` / `audio` / `black_frames`, each decoding part of the
+clip via `inspect_clip(on_step=...)`). There is no coarse "verifying" line
+above them: it would say less than the four beneath it. Those step names are a
+**contract with `app.js`'s label map** — an unlabelled step renders as a blank
+line — and a test pins the set from both ends.
+
 Client-side, consecutive frames for the same step **rewrite the line in place**;
 ffmpeg reports every percent, so appending would produce ~100 near-identical
 lines. Measured: 15 ticks over an 8.5s render, 9 total lines on screen.

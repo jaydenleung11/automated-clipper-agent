@@ -18,7 +18,7 @@ import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from .media import MediaInfo, extract_audio_pcm, ffmpeg_path, probe, run
 from .signals import detect_audio_clipping
@@ -293,11 +293,35 @@ def check_black_frames(path: Path, info: MediaInfo) -> Check:
 # --------------------------------------------------------------------------
 
 
-def inspect_clip(path: Path, info: Optional[MediaInfo] = None) -> QualityReport:
-    """Run every quality check against a rendered clip."""
+def inspect_clip(
+    path: Path,
+    info: Optional[MediaInfo] = None,
+    on_step: Optional[Callable[[str], None]] = None,
+) -> QualityReport:
+    """Run every quality check against a rendered clip.
+
+    `on_step` is called with the name of each check just before it runs. Each
+    one decodes part of the clip through ffmpeg, so from outside this is
+    several seconds of silence; naming them is what lets a caller show which
+    is in flight. Observational only -- a listener that raises is ignored,
+    because a broken progress display must not cost the user their quality
+    report.
+    """
     info = info or probe(path)
     report = QualityReport(path=path)
+
+    def step(name: str) -> None:
+        if on_step is None:
+            return
+        try:
+            on_step(name)
+        except Exception:  # noqa: BLE001 - never let a listener break the report
+            pass
+
+    step("sharpness")
     report.checks.append(check_blur(path, info))
+    step("audio")
     report.checks.extend(check_audio(path, info))
+    step("black_frames")
     report.checks.append(check_black_frames(path, info))
     return report
