@@ -323,6 +323,11 @@ class CampaignSession:
 
         self.notes: list[str] = []
 
+        # Optional progress listener, set by the chat layer so the slow parts
+        # of a render can narrate themselves. Purely observational: nothing
+        # here reads it back, and it carries no verdicts -- see `_emit`.
+        self.on_event: Optional[Callable[[dict], None]] = None
+
         candidates_path = self.output_dir / "candidates.json"
         if not candidates_path.is_file():
             raise ToolError(
@@ -416,6 +421,28 @@ class CampaignSession:
             return dc_replace(base, transcript=shifted)
         return base
 
+    def _emit(self, step: str, **data: Any) -> None:
+        """Narrate a sub-step of slow work. Best effort, never load-bearing.
+
+        A render is the longest thing this tool does -- an ffmpeg pass over
+        the source plus an ffprobe, a compliance check and a quality
+        inspection -- and from outside it is one silent pause. These say which
+        part is running.
+
+        Same two rules the chat layer's own `_emit` follows. A listener can
+        never fail a render: anything it raises is swallowed, because a
+        disconnected browser must not abort an encode that is already writing
+        a file. And no step carries a VERDICT -- "checking compliance" is a
+        statement about what is running, never about how it turned out. The
+        verdict has exactly one renderer and this is not it.
+        """
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"event": "step", "step": step, **data})
+        except Exception:  # noqa: BLE001 - a broken listener is not a failed render
+            pass
+
     def _render_brief(self, edit: ClipEdit) -> Brief:
         """The brief handed to the renderer, with any audio override applied.
 
@@ -499,6 +526,7 @@ class CampaignSession:
                 f"(minimum {_MIN_CLIP_S:g}s). Pick a wider window."
             )
 
+        self._emit("preparing", clip_id=edit.clip_id)
         style = self._caption_style(edit, warnings)
         signals = self._render_signals(edit, warnings)
         render_brief = self._render_brief(edit)
@@ -516,6 +544,16 @@ class CampaignSession:
         work_dir.mkdir(parents=True, exist_ok=True)
         work = work_dir / f"{edit.clip_id}.mp4"
 
+        # The long one. Named with the clip length and the source file so the
+        # wait has a reason attached to it -- "rendering" alone gives the user
+        # no way to tell a 10-second cut from a stuck process.
+        self._emit(
+            "rendering",
+            clip_id=edit.clip_id,
+            seconds=round(edit.duration, 2),
+            source=Path(edit.source).name,
+            captions=edit.burn_captions is not False,
+        )
         try:
             render = render_clip(
                 candidate,
@@ -531,6 +569,7 @@ class CampaignSession:
             work.unlink(missing_ok=True)
             raise
 
+        self._emit("swapping", clip_id=edit.clip_id)
         archived = self._archive_existing(dest, edit.revision)
         work.replace(dest)
 
@@ -549,6 +588,10 @@ class CampaignSession:
         edit.last_required_text_burned = render.required_text_burned
         edit.last_audio_source = render.audio_source
 
+        # An ffprobe of the finished file, the deterministic brief check, and
+        # the quality inspection all happen inside verify() -- one more silent
+        # pause after the encode, so it gets its own line.
+        self._emit("verifying", clip_id=edit.clip_id)
         report, quality = self.verify(edit.clip_id, render=render)
         violations = [r.element for r in report.failures]
 
@@ -556,6 +599,7 @@ class CampaignSession:
         self.state.put(edit)
         self.state.save()
 
+        self._emit("writing", clip_id=edit.clip_id)
         self._write_readme(edit, candidate, render, report, quality)
 
         message = summary

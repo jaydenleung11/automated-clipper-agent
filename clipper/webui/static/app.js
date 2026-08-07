@@ -415,8 +415,26 @@ function progressLabel(ev) {
       (ev.clip_id ? " on " + ev.clip_id : "");
   }
   if (ev.event === "checking") {
-    return "Re-rendering and checking " + (ev.clip_id || "the clip") +
-      " against the brief...";
+    return "Finishing up on " + (ev.clip_id || "the clip") + "...";
+  }
+  // Sub-steps from inside the tool. A render is the longest thing here, so it
+  // is broken down rather than left as one silent pause -- and the rendering
+  // line carries the clip length and source name, so the wait has a visible
+  // reason instead of looking like a hang.
+  if (ev.event === "step") {
+    const clip = ev.clip_id || "the clip";
+    if (ev.step === "preparing") return "Preparing the cut for " + clip + "...";
+    if (ev.step === "rendering") {
+      return "Rendering " + clip + " — " + (ev.seconds || "?") + "s from " +
+        (ev.source || "source") + (ev.captions ? ", burning captions" : "") +
+        " (this is the slow part)...";
+    }
+    if (ev.step === "swapping") return "Swapping in the new render...";
+    if (ev.step === "verifying") {
+      return "Probing " + clip + " and checking it against the brief...";
+    }
+    if (ev.step === "writing") return "Writing the clip README...";
+    return "";
   }
   return "";
 }

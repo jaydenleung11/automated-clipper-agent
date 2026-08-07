@@ -2522,6 +2522,11 @@ class ChatEngine:
         self.dispatch = build_dispatch(session)
         # Progress listener. Optional and purely observational -- see `_emit`.
         self.on_event = on_event
+        # The slow part of a turn happens INSIDE a tool (the ffmpeg pass, then
+        # the probe and checks), where this engine cannot see. Handing the
+        # session the same emitter lets those narrate themselves onto the one
+        # stream, instead of the whole render arriving as a single silent gap.
+        session.on_event = self._emit_raw if on_event else None
 
         resolved: list[ProviderConfig] = list(
             PROVIDER_CHAIN if chain is None else chain
@@ -2669,10 +2674,14 @@ class ChatEngine:
         progress line that said "passed" would be a second, unpoliced renderer
         for the one thing this project refuses to render twice.
         """
+        self._emit_raw({"event": event, **data})
+
+    def _emit_raw(self, payload: dict) -> None:
+        """Forward an already-built event. What `tools.py` hands us."""
         if self.on_event is None:
             return
         try:
-            self.on_event({"event": event, **data})
+            self.on_event(payload)
         except Exception:  # noqa: BLE001 - a broken listener is not a failed turn
             pass
 

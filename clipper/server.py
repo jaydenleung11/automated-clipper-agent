@@ -401,18 +401,31 @@ async def chat_stream(campaign_id: str, request: Request) -> Any:
                 on_event=lambda ev: events.put(("progress", ev)),
             )
             events.put(("done", redact_payload(result.to_dict())))
+        # Both paths build the body with `error_body_from`, the same helper the
+        # blocking endpoint uses. That is what folds in the PARTIAL turn a
+        # failure may be carrying: a turn can die on a later round-trip after
+        # an edit already rendered, and those clips are mutated on disk with
+        # real Python compliance verdicts attached. Building a bare
+        # {"error": ...} here instead threw that away, so a user whose turn
+        # failed at step 2 saw only "the model returned no choices" and never
+        # learned a clip had been re-rendered and checked. Caught live.
         except ChatError as exc:
             events.put((
                 "error",
-                {"error": {"code": exc.code, "message": str(exc)},
-                 "status": exc.status_code},
+                dict(redact_payload(error_body_from(exc, exc.code, str(exc))),
+                     status=exc.status_code),
             ))
         except Exception as exc:  # noqa: BLE001 - never leak a traceback
             events.put((
                 "error",
-                {"error": {"code": "internal_error",
-                           "message": f"Unexpected {type(exc).__name__}: {exc}"},
-                 "status": 500},
+                dict(
+                    redact_payload(error_body_from(
+                        exc, "internal_error",
+                        f"Unexpected {type(exc).__name__} while handling the "
+                        f"turn: {exc}",
+                    )),
+                    status=500,
+                ),
             ))
         finally:
             events.put((_SENTINEL, None))

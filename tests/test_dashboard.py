@@ -1230,8 +1230,50 @@ else:
            f"an unknown model key is a 422, not a silent fallback to the "
            f"default ({r.status_code})")
 
+    # ---- the streaming turn -------------------------------------------------
+    # It sits BESIDE the frozen endpoint. The thing most easily got wrong is
+    # the failure path: a turn can die on a later round-trip AFTER an edit has
+    # already rendered, and `error_body_from` folds that partial turn -- with
+    # its real Python compliance verdicts -- into the error body. A first cut
+    # of the stream built a bare {"error": ...} instead and dropped it, so a
+    # user whose turn failed at step 2 was never told a clip had been
+    # re-rendered. These pin the two bodies together.
+    def _sse_frames(text):
+        out = []
+        for chunk in text.split("\n\n"):
+            name, data = None, ""
+            for line in chunk.split("\n"):
+                if line.startswith("event: "):
+                    name = line[7:].strip()
+                elif line.startswith("data: "):
+                    data += line[6:]
+            if name and data:
+                out.append((name, json.loads(data)))
+        return out
+
+    _blocking = wired.post("/chat/no-such-campaign", json={"message": "hi"})
+    _streamed = wired.post("/chat/no-such-campaign/stream", json={"message": "hi"})
+    expect(_streamed.status_code == 200,
+           f"the stream itself is a 200; the FAILURE rides in a frame "
+           f"({_streamed.status_code})")
+    _errs = [d for n, d in _sse_frames(_streamed.text) if n == "error"]
+    expect(len(_errs) == 1, f"exactly one error frame ({len(_errs)})")
+    if _errs:
+        expect(_errs[0].get("status") == _blocking.status_code,
+               "the frame carries the status the blocking endpoint would return")
+        expect({k: v for k, v in _errs[0].items() if k != "status"}
+               == _blocking.json(),
+               "the streamed error body is IDENTICAL to the blocking one, so a "
+               "partial turn's compliance verdicts survive the failure path")
+    _src = (Path(clipper_server.__file__)).read_text(encoding="utf-8")
+    expect("error_body_from(exc" in _src.split("async def chat_stream", 1)[1],
+           "the stream builds its error body with error_body_from -- the same "
+           "helper that folds in a partial turn -- not by hand")
+
     paths = {getattr(rt, "path", "") for rt in clipper_server.app.routes}
     expect("/chat/{campaign_id}" in paths, "the chat endpoint is still registered")
+    expect("/chat/{campaign_id}/stream" in paths,
+           "the streaming endpoint is registered ALONGSIDE it, not instead")
     expect(not any(p in {"/campaigns", "/health", "/chat/{campaign_id}"}
                    for p in [getattr(rt, "path", "") for rt in dashboard.router.routes]),
            "no dashboard route shadows a frozen-contract path")
