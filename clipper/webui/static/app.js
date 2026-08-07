@@ -425,9 +425,10 @@ function progressLabel(ev) {
     const clip = ev.clip_id || "the clip";
     if (ev.step === "preparing") return "Preparing the cut for " + clip + "...";
     if (ev.step === "rendering") {
+      const pct = (typeof ev.percent === "number") ? "  " + ev.percent + "%" : "";
       return "Rendering " + clip + " — " + (ev.seconds || "?") + "s from " +
         (ev.source || "source") + (ev.captions ? ", burning captions" : "") +
-        " (this is the slow part)...";
+        pct;
     }
     if (ev.step === "swapping") return "Swapping in the new render...";
     if (ev.step === "verifying") {
@@ -443,14 +444,24 @@ function liveLog(box, turns) {
   const log = el("div", "activity");
   box.appendChild(log);
   let pending = null;
+  let pendingKey = null;
   return {
     push: function (ev) {
       const text = progressLabel(ev);
       if (!text) return;
+      // ffmpeg reports every percent, so a render would otherwise append ~100
+      // near-identical lines. Consecutive frames describing the SAME step
+      // rewrite the line in place; only a genuinely new step appends.
+      const key = ev.event === "step" ? "step:" + ev.step : ev.event;
+      if (pending && key === pendingKey) {
+        pending.textContent = text;
+        return;
+      }
       // The previous line is settled the moment the next thing starts, so the
       // list reads as completed steps plus one in flight.
       if (pending) pending.classList.add("done");
       pending = el("div", "activity-line", text);
+      pendingKey = key;
       log.appendChild(pending);
       turns.scrollTop = turns.scrollHeight;
     },

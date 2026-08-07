@@ -554,6 +554,15 @@ class CampaignSession:
             source=Path(edit.source).name,
             captions=edit.burn_captions is not False,
         )
+        # Only forward percent when someone is listening: with no listener this
+        # stays the plain blocking `run()` it has always been, so the CLI and
+        # the tests take none of the Popen path's risk.
+        def _render_pct(pct: int) -> None:
+            self._emit("rendering", clip_id=edit.clip_id, percent=pct,
+                       seconds=round(edit.duration, 2),
+                       source=Path(edit.source).name,
+                       captions=edit.burn_captions is not False)
+
         try:
             render = render_clip(
                 candidate,
@@ -564,6 +573,7 @@ class CampaignSession:
                 reframe_mode=edit.reframe_mode,
                 burn_captions=edit.burn_captions,
                 caption_style=style,
+                on_progress=_render_pct if self.on_event else None,
             )
         except MediaError:
             work.unlink(missing_ok=True)

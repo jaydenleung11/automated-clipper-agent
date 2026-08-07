@@ -372,6 +372,23 @@ machine goes through the one fetch the target guard checks. Note that guard is
 a plain substring scan of the file: *mentioning* the banned name in a comment
 fails the build, which is why the comment there talks around it.
 
+**Sub-steps and real ffmpeg percent.** The slow part happens inside `tools.py`,
+so `CampaignSession` takes the same listener and `apply()` narrates the real
+boundaries (preparing / rendering / swapping / verifying / writing). The encode
+reports true percent via `media.run_with_progress`, which is **deliberately
+separate from `run()`**: every ffprobe call and every error path goes through
+`run`'s `subprocess.run(capture_output=True)`, and that is what guarantees
+stderr arrives whole — so the Popen risk is taken only by the one caller that
+benefits. With no listener it delegates straight back to `run()`, so the CLI
+takes none of it. It drains stdout and stderr on **separate threads**; reading
+one to completion first is the classic pipe deadlock. Percent is capped at 99
+(100 while it is still muxing reads as a hang) and `_raise_failed` is shared,
+so a failure — including the pointer strip — reads identically either way.
+
+Client-side, consecutive frames for the same step **rewrite the line in place**;
+ffmpeg reports every percent, so appending would produce ~100 near-identical
+lines. Measured: 15 ticks over an 8.5s render, 9 total lines on screen.
+
 The old `playActivity` replay is kept as the fallback for a whole response. The
 log is no longer deleted when it finishes — it was removed after a 1800ms cap,
 which is why it could never actually be read.

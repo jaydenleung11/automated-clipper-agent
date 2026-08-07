@@ -226,6 +226,77 @@ expect(r.compliant, "MANUAL items are not violations, but stay unticked")
 r = check_compliance(make_brief(), tmp / "missing.mp4", info=None)
 expect(not r.compliant, "missing file fails without needing ffmpeg")
 
+print("\n=== ffmpeg progress reporting ===")
+# run_with_progress takes the Popen path; run() does not. The two things that
+# would silently break: percent going wrong, and a FAILING encode losing its
+# stderr (the Popen path drains two pipes concurrently, and getting that wrong
+# deadlocks or truncates).
+from clipper.media import ffmpeg_path, run_with_progress  # noqa: E402
+from clipper.errors import MediaError  # noqa: E402
+
+_ff = ffmpeg_path()
+if not _ff:
+    print("SKIP: ffmpeg not on PATH")
+else:
+    _out = tmp / "progress_probe.mp4"
+    _seen = []
+    run_with_progress(
+        [_ff, "-hide_banner", "-nostdin", "-y", "-f", "lavfi",
+         "-i", "testsrc=size=320x240:rate=15", "-t", "3",
+         "-c:v", "libx264", "-preset", "ultrafast", str(_out)],
+        total_seconds=3.0, on_progress=_seen.append, timeout=120,
+    )
+    expect(_out.is_file() and _out.stat().st_size > 0,
+           "run_with_progress still produces the file it was asked for")
+    expect(_seen and all(0 <= p <= 99 for p in _seen),
+           f"percent stays in 0..99 -- never 100 before the process exits, "
+           f"which would read as a hang while it muxes ({_seen[:4]}...)")
+    expect(_seen == sorted(_seen), f"percent never goes backwards ({_seen})")
+
+    # No listener => the plain blocking run(), so the CLI and every test take
+    # none of the Popen path's risk.
+    _out2 = tmp / "progress_none.mp4"
+    run_with_progress(
+        [_ff, "-hide_banner", "-nostdin", "-y", "-f", "lavfi",
+         "-i", "testsrc=size=160x120:rate=10", "-t", "1",
+         "-c:v", "libx264", "-preset", "ultrafast", str(_out2)],
+        total_seconds=1.0, on_progress=None, timeout=120,
+    )
+    expect(_out2.is_file(), "with no listener it delegates to run() and still works")
+
+    # The regression that matters most: a failure must still carry its stderr.
+    try:
+        run_with_progress(
+            [_ff, "-hide_banner", "-nostdin", "-y", "-i",
+             str(tmp / "nope_does_not_exist.mp4"), "-t", "1", str(tmp / "x.mp4")],
+            total_seconds=1.0, on_progress=lambda p: None, timeout=60,
+        )
+        expect(False, "a failing encode raises MediaError")
+    except MediaError as _exc:
+        _msg = str(_exc)
+        expect("ffmpeg stderr" in _msg,
+               "a failed encode still carries its stderr tail through the "
+               "Popen path -- the whole point of draining both pipes")
+        expect("nope_does_not_exist" in _msg,
+               "...and the stderr actually names the cause")
+        expect("@ 0x" not in _msg and "@ 000" not in _msg,
+               "the pointer strip applies here too, so this failure is as "
+               "deterministic as run()'s")
+
+    # A listener that throws must not take the encode down with it.
+    _out3 = tmp / "progress_angry.mp4"
+    def _angry(_pct):
+        raise RuntimeError("listener exploded")
+    run_with_progress(
+        [_ff, "-hide_banner", "-nostdin", "-y", "-f", "lavfi",
+         "-i", "testsrc=size=160x120:rate=10", "-t", "2",
+         "-c:v", "libx264", "-preset", "ultrafast", str(_out3)],
+        total_seconds=2.0, on_progress=_angry, timeout=120,
+    )
+    expect(_out3.is_file(),
+           "a listener raising on every tick never kills an encode that is "
+           "already writing a file")
+
 print("\n=== ffmpeg stderr is deterministic ===")
 # ffmpeg tags log lines with the address of the context that emitted them.
 # That address changes every process, so the SAME failure used to render as

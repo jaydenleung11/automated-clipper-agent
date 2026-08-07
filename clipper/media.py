@@ -12,9 +12,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .errors import MediaError
 
@@ -96,15 +97,116 @@ def run(
         raise MediaError(f"Timed out after {timeout}s: {' '.join(cmd)}") from exc
 
     if proc.returncode != 0:
-        tail = "\n".join(
-            _strip_context_pointers((proc.stderr or "").strip()).splitlines()[-20:]
-        )
-        raise MediaError(
-            f"Command failed (exit {proc.returncode}):\n"
-            f"  {' '.join(cmd)}\n"
-            f"--- ffmpeg stderr (last 20 lines) ---\n{tail}"
-        )
+        _raise_failed(cmd, proc.returncode, proc.stderr or "")
     return proc
+
+
+def _raise_failed(cmd: Sequence[str], returncode: int, stderr: str) -> None:
+    """The one place a failed ffmpeg/ffprobe becomes a MediaError.
+
+    Shared by `run` and `run_with_progress` so a failure reads identically
+    whichever one was used -- including the pointer stripping, without which
+    the same failure produces different text on every invocation.
+    """
+    tail = "\n".join(_strip_context_pointers(stderr.strip()).splitlines()[-20:])
+    raise MediaError(
+        f"Command failed (exit {returncode}):\n"
+        f"  {' '.join(cmd)}\n"
+        f"--- ffmpeg stderr (last 20 lines) ---\n{tail}"
+    )
+
+
+# `-progress pipe:1` makes ffmpeg write machine-readable progress to STDOUT,
+# which is free here because output always goes to a file. `-nostats` drops the
+# human progress line it would otherwise scribble into stderr, so the stderr we
+# capture stays the error log it is meant to be.
+_PROGRESS_FLAGS = ("-progress", "pipe:1", "-nostats")
+
+
+def run_with_progress(
+    cmd: Sequence[str],
+    *,
+    total_seconds: float,
+    on_progress: Optional[Callable[[int], None]],
+    timeout: int = 3600,
+    cwd: Optional[Path] = None,
+) -> None:
+    """Run ffmpeg, reporting integer percent complete as it encodes.
+
+    Deliberately NOT folded into `run`. Every ffprobe call and every existing
+    error path goes through `run`, and its `subprocess.run(capture_output=True)`
+    is what guarantees stderr arrives whole -- so this takes the Popen risk on
+    the single caller that benefits (the encode) instead of imposing it on all
+    of them. With no callback it simply delegates to `run`.
+
+    stdout and stderr are drained CONCURRENTLY, on separate threads. Reading
+    one to completion before the other is the classic pipe deadlock: ffmpeg
+    blocks writing to a full stderr buffer while we sit waiting on stdout, and
+    the render hangs forever with no output and no error.
+
+    `on_progress` is best-effort and observational -- anything it raises is
+    swallowed, because a listener must never kill an encode that is mid-write.
+    """
+    if on_progress is None or total_seconds <= 0:
+        run(cmd, timeout=timeout, cwd=cwd)
+        return
+
+    full = [cmd[0], *_PROGRESS_FLAGS, *cmd[1:]]
+    proc = subprocess.Popen(
+        full,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(cwd) if cwd else None,
+    )
+
+    err_parts: list[str] = []
+
+    def drain_err() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err_parts.append(line)
+
+    err_thread = threading.Thread(target=drain_err, daemon=True)
+    err_thread.start()
+
+    last_pct = -1
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            key, _, value = line.strip().partition("=")
+            # `out_time_us` is microseconds and is the reliable field.
+            # `out_time_ms` is ALSO microseconds in most builds despite its
+            # name, so it is read only as a fallback and treated the same way.
+            if key not in ("out_time_us", "out_time_ms"):
+                continue
+            try:
+                elapsed = int(value) / 1_000_000.0
+            except ValueError:
+                continue  # "N/A" before the first frame lands
+            # Capped below 100: the encode is not finished until the process
+            # exits, and showing 100% while it is still muxing reads as a hang.
+            pct = max(0, min(99, int(elapsed * 100.0 / total_seconds)))
+            if pct != last_pct:
+                last_pct = pct
+                try:
+                    on_progress(pct)
+                except Exception:  # noqa: BLE001 - a listener never kills an encode
+                    pass
+    finally:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise MediaError(f"Timed out after {timeout}s: {' '.join(cmd)}")
+        err_thread.join(timeout=5)
+
+    if proc.returncode != 0:
+        # `cmd`, not `full`: the reported command is the one worth re-running
+        # by hand, and the progress plumbing is not part of it.
+        _raise_failed(cmd, proc.returncode, "".join(err_parts))
 
 
 @dataclass

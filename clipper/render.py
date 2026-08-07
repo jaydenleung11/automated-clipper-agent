@@ -16,7 +16,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .captions import (
     CaptionStyle,
@@ -26,7 +26,7 @@ from .captions import (
     write_ass,
 )
 from .errors import MediaError
-from .media import MediaInfo, probe, require_ffmpeg, run
+from .media import MediaInfo, probe, require_ffmpeg, run, run_with_progress
 from .models import AspectRatio, Brief, Candidate, SignalSet
 from .style import StyleProfile
 
@@ -130,6 +130,7 @@ def render_clip(
     reframe_mode: str = "crop",
     burn_captions: Optional[bool] = None,
     caption_style: Optional[CaptionStyle] = None,
+    on_progress: Optional[Callable[[int], None]] = None,
 ) -> RenderResult:
     """Render one candidate into a brief-compliant clip.
 
@@ -214,7 +215,17 @@ def render_clip(
         ]
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        run(cmd, cwd=workdir if subtitle_name else None, timeout=1800)
+        # `duration` is the CLIP length, which is what ffmpeg is asked to write
+        # (`-t`), so its own out_time maps straight onto a percentage. The
+        # source file's length is irrelevant here -- a 10s cut from an 800MB
+        # trailer is 10s of encoding, not 800MB of it.
+        run_with_progress(
+            cmd,
+            total_seconds=duration,
+            on_progress=on_progress,
+            cwd=workdir if subtitle_name else None,
+            timeout=1800,
+        )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
