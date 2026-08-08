@@ -82,7 +82,7 @@ from fastapi.responses import (
     Response,
 )
 
-from . import fetch, llm_client, recycle
+from . import fetch, llm_client, recycle, research
 from .brief import parse_brief
 from .errors import BriefError
 from .media import ffprobe_path
@@ -1636,6 +1636,8 @@ def _render_new_campaign_form(
     error: str = "",
     notice: str = "",
     status: int = 200,
+    research_topic: str = "",
+    research_panel: str = "",
 ) -> HTMLResponse:
     """The one place `new_campaign.html` is rendered.
 
@@ -1675,6 +1677,8 @@ def _render_new_campaign_form(
         pasted_text=esc(pasted_text),
         paste_notice=paste_notice,
         keep_original_checked=keep_original,
+        research_topic=esc(research_topic),
+        research_panel=research_panel,
         **template_values,
     )
     return page(
@@ -1808,6 +1812,196 @@ async def new_campaign_parse(request: Request) -> Response:
     }
     return _render_new_campaign_form(
         values=fields, pasted_text=pasted_text, notice=notice
+    )
+
+
+def _research_link(finding: "research.Finding", note: str = "") -> str:
+    """One result, as a plain outbound link and nothing else.
+
+    `target=_blank` + `rel="noopener noreferrer"` because these are
+    third-party pages we did not vet. There is deliberately NO form, button or
+    checkbox on a result: nothing here posts a researched URL back into this
+    app. A shortlisted link is something the user opens, and the only route by
+    which one could ever become a file is the user downloading it themselves
+    and typing the local path -- which is the whole point of the boundary.
+    """
+    label = esc(finding.title or finding.url)
+    snippet = f'<span class="research-snippet">{esc(finding.snippet)}</span>' if (
+        finding.snippet) else ""
+    note_html = f'<span class="research-note">{esc(note)}</span>' if note else ""
+    return (
+        '<li class="research-result">'
+        f'<a href="{esc(finding.url)}" target="_blank" rel="noopener noreferrer">'
+        f"{label}</a>{note_html}{snippet}"
+        f'<span class="mono">{esc(finding.url)}</span>'
+        "</li>"
+    )
+
+
+def _style_research_panel(found: "research.StyleResearch", notice: str) -> str:
+    """Render style research: per-source status, then the links.
+
+    Deliberately does NOT use `.st-fail` / `.es-violations`. Those are the
+    COMPLIANCE fail styles, and this page's siblings render compliance status
+    with them -- an "this source returned nothing" marker sharing that class
+    would make a research gap skim as "this clip violates the brief". Two
+    unrelated axes, one red pill, and the reader cannot tell which they are
+    looking at. `.intake-flag` is its own thing.
+    """
+    parts = [
+        '<section class="card research-panel">',
+        f"<h2>Style research — {esc(found.topic)}</h2>",
+    ]
+    if notice:
+        parts.append(f'<p class="intake-flag">{esc(notice)}</p>')
+
+    parts.append('<ul class="research-sources">')
+    for result in found.results:
+        state = "intake-flag" if result.flagged else "research-ok"
+        detail = f" — {esc(result.reason)}" if result.reason else ""
+        parts.append(
+            f'<li class="{state}"><strong>{esc(result.source.label)}</strong>: '
+            f"{len(result.findings)} result(s){detail}</li>"
+        )
+    parts.append("</ul>")
+
+    if found.evidence:
+        parts.append("<h3>What was found</h3><ul class='research-results'>")
+        parts.extend(_research_link(f) for f in found.evidence)
+        parts.append("</ul>")
+    if found.browse_links:
+        # Kept visually separate from evidence, with the reason inline. These
+        # are useful -- they are the Top Ads pages the style-reference guidance
+        # tells you to look at -- but they are not about this campaign, and
+        # listing them beside real matches would imply they are.
+        parts.append(
+            "<h3>Browse surfaces</h3>"
+            '<p class="hint">Not matched to your topic — these are entry points '
+            "to open and look through yourself.</p><ul class='research-results'>")
+        parts.extend(_research_link(f) for f in found.browse_links)
+        parts.append("</ul>")
+    parts.append(
+        '<p class="hint">Creative-guidance fields below were pre-filled from this. '
+        "REQUIRED brief elements were not touched and never are — those come from "
+        "the campaign's own document.</p></section>"
+    )
+    return "".join(parts)
+
+
+def _shortlist_panel(shortlist: "research.CandidateShortlist") -> str:
+    """Render the self-source shortlist: links to open, never to fetch."""
+    parts = [
+        '<section class="card research-panel">',
+        f"<h2>Candidate clips — {esc(shortlist.topic)}</h2>",
+    ]
+    if shortlist.error:
+        parts.append(f'<p class="intake-flag">{esc(shortlist.error)}</p>')
+    elif not shortlist.findings:
+        parts.append(
+            '<p class="intake-flag">No candidates found for that topic. Try '
+            "different wording, or find footage yourself.</p>"
+        )
+    else:
+        parts.append(
+            '<p class="hint"><strong>These are links, not downloads.</strong> This '
+            "tool never downloads third-party platform video — not even when a "
+            "brief says you may source your own clips, because that permission is "
+            "the campaign organiser's to give and the platform's terms are not. "
+            "Open one, save it yourself, then put the local file path in "
+            "<em>Source footage</em> below.</p>"
+        )
+        parts.append("<ul class='research-results'>")
+        parts.extend(_research_link(f) for f in shortlist.findings)
+        parts.append("</ul>")
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _research_topic_from(values: dict) -> str:
+    """What to search for. The campaign name is the best available handle."""
+    for key in ("research_topic", "campaign_name", "campaign_id"):
+        value = (values.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+@router.post("/ui/campaigns/new/research", include_in_schema=False)
+async def new_campaign_research(request: Request) -> Response:
+    """Fill the CREATIVE-GUIDANCE fields from web research. Writes nothing.
+
+    Merges only `research.CREATIVE_KEYS` over what the user has already typed,
+    so a REQUIRED brief element can never be touched from here -- and
+    `summarise_style` rebuilds its own output from that same tuple, so this is
+    the second of two independent places that has to be wrong before a
+    scraped value could reach a compliance-checked field.
+    """
+    values = {k: v.strip() for k, v in (await form_values(request)).items()}
+    topic = _research_topic_from(values)
+    pasted = values.get("pasted_text", "")
+
+    if not topic:
+        return _render_new_campaign_form(
+            values=values, pasted_text=pasted, status=422,
+            error="Give a topic (or fill in the campaign name) before researching.",
+        )
+
+    try:
+        found = research.style_references(topic)
+    except research.ResearchUnavailable as exc:
+        # "Not set up" is not "failed": nothing is wrong, a key is missing, and
+        # every other part of intake works without it.
+        return _render_new_campaign_form(
+            values=values, pasted_text=pasted, research_topic=topic,
+            notice=str(exc),
+        )
+    except research.ResearchError as exc:
+        return _render_new_campaign_form(
+            values=values, pasted_text=pasted, research_topic=topic,
+            error=f"Research failed, so nothing was pre-filled: {exc}",
+            status=502,
+        )
+
+    fields, notice = research.summarise_style(found)
+    merged = dict(values)
+    for key in research.CREATIVE_KEYS:
+        if fields.get(key):
+            merged[key] = fields[key]
+
+    return _render_new_campaign_form(
+        values=merged, pasted_text=pasted, research_topic=topic,
+        research_panel=_style_research_panel(found, notice),
+    )
+
+
+@router.post("/ui/campaigns/new/candidates", include_in_schema=False)
+async def new_campaign_candidates(request: Request) -> Response:
+    """Shortlist candidate clips for a brief that permits self-sourcing.
+
+    Surfaces links. Downloads nothing, and cannot: the response is HTML with
+    anchors in it, and every URL it lists is one `fetch.classify_url` refuses.
+    """
+    values = {k: v.strip() for k, v in (await form_values(request)).items()}
+    topic = _research_topic_from(values)
+    pasted = values.get("pasted_text", "")
+
+    if not topic:
+        return _render_new_campaign_form(
+            values=values, pasted_text=pasted, status=422,
+            error="Give a topic (or fill in the campaign name) before searching.",
+        )
+
+    try:
+        shortlist = research.self_source_candidates(topic)
+    except research.ResearchUnavailable as exc:
+        return _render_new_campaign_form(
+            values=values, pasted_text=pasted, research_topic=topic,
+            notice=str(exc),
+        )
+
+    return _render_new_campaign_form(
+        values=values, pasted_text=pasted, research_topic=topic,
+        research_panel=_shortlist_panel(shortlist),
     )
 
 

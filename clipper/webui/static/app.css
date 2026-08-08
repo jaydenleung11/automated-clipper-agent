@@ -564,6 +564,36 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
 .entry { border-top: var(--hair); padding-top: 10px; margin-top: 10px; }
 .intake label { display: block; margin: 12px 0 4px; font-family: var(--mono);
                 font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; }
+/* ---- web research panel ------------------------------------------------
+ *
+ * `.intake-flag` is DELIBERATELY NOT `.st-fail` / `.es-violations`. Those mean
+ * "this clip violates the brief", and the campaign list renders them on pages
+ * a click away. A research gap ("Meta returned nothing") sharing that styling
+ * would collapse two unrelated axes into one red pill and leave the reader
+ * unable to tell which they are looking at — the same summarising-into-a-lie
+ * failure the tri-state compliance vocabulary exists to prevent.
+ *
+ * So: same hazard colour for attention, but a rule-and-bar treatment rather
+ * than a filled pill, and never the pill shape. It reads as "look at this",
+ * not as "this failed a check".
+ */
+.research-form .research-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.research-panel h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.07em;
+                     font-family: var(--mono); margin: 18px 0 6px; }
+.research-sources { list-style: none; padding: 0; margin: 12px 0; }
+.research-sources li { padding: 5px 0 5px 10px; border-left: 3px solid var(--rule-colour, #ddd);
+                       font-size: 13px; }
+.intake-flag { border-left: 3px solid var(--fail); padding: 5px 0 5px 10px;
+               color: var(--ink); font-size: 13px; }
+.research-ok { border-left-color: var(--acid) !important; }
+.research-results { list-style: none; padding: 0; margin: 0; }
+.research-result { padding: 9px 0; border-top: var(--hair); font-size: 13px; }
+.research-result a { display: block; font-weight: 600; }
+.research-result .mono { display: block; font-size: 11px; color: var(--muted);
+                         word-break: break-all; margin-top: 2px; }
+.research-snippet { display: block; color: var(--muted); margin-top: 3px; }
+.research-note { display: block; color: var(--manual); font-size: 12px; margin-top: 2px; }
+
 /* The one checkbox on these forms. Both `.intake label` and
    `.add-files-form label` are block-level uppercase mono field captions, which
    is wrong for a control whose text sits BESIDE the box and is read as a

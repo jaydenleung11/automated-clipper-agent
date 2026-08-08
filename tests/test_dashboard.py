@@ -2757,6 +2757,163 @@ if client is not None and llm_client is not None:
            "instead of wiping it")
     expect('value="prefill-check"' in r.text, "campaign_id is preserved across the error too")
 
+    # ======================================================================
+    print("\n=== web research routes (offline: research.* is stubbed) ===")
+    # ======================================================================
+    from clipper import research as _research
+
+    _real_style = _research.style_references
+    _real_summary = _research.summarise_style
+    _real_candidates = _research.self_source_candidates
+
+    def _finding(url, title="A title", snippet="a snippet"):
+        return _research.Finding(title=title, url=url, snippet=snippet,
+                                 source_label="YouTube")
+
+    # ---- style research pre-fills ONLY the creative fields ---------------
+    _research.style_references = lambda topic, **kw: _research.StyleResearch(
+        topic=topic,
+        results=[
+            _research.SourceResult(
+                source=_research.YOUTUBE_TRENDING,
+                findings=(_finding("https://www.youtube.com/shorts/abc"),)),
+            _research.SourceResult(source=_research.META_AD_LIBRARY),
+            _research.SourceResult(
+                source=_research.TIKTOK_CREATIVE_CENTER,
+                findings=(_finding(
+                    "https://ads.tiktok.com/business/creativecenter/inspiration/topads/pc/en"),)),
+        ],
+    )
+    _research.summarise_style = lambda found, **kw: (
+        {"tone": "punchy", "moment_type": "reaction", "reference_posts": "",
+         "why_it_worked": "", "editing_patterns": "hard cuts"},
+        "No results from Meta Ad Library (no results from this source).",
+    )
+
+    r = client.post("/ui/campaigns/new/research",
+                    data={"research_topic": "Prime energy drink",
+                          "campaign_id": "keep-me", "duration": "15-60s"})
+    expect(r.status_code == 200, f"research re-renders the form ({r.status_code})")
+    expect('value="punchy"' in r.text, "a creative field was pre-filled from research")
+    expect('value="hard cuts"' in r.text, "editing_patterns was pre-filled too")
+    expect('value="keep-me"' in r.text and 'value="15-60s"' in r.text,
+           "what the user already typed survives the research round-trip")
+    expect("Style research" in r.text, "the research panel is rendered")
+    expect("youtube.com/shorts/abc" in r.text, "the evidence link is listed")
+
+    # The panel must separate browse links from evidence, and must never use
+    # the compliance fail classes for a research gap.
+    expect("Browse surfaces" in r.text and "creativecenter" in r.text,
+           "browse-surface entry points are listed under their own heading")
+
+    # WHICH SECTION a link lands in is the whole point, and asserting only
+    # "it appears somewhere" misses it: rendering the browse link in BOTH
+    # sections satisfies that and still presents a generic landing page as
+    # evidence about the campaign. Confirmed by mutation -- swapping
+    # `found.evidence` for `found.findings` left the weaker version green.
+    _evidence_block = r.text.split("What was found", 1)[1].split("Browse surfaces", 1)[0]
+    expect("youtube.com/shorts/abc" in _evidence_block,
+           "the topic-matched result is under 'What was found'")
+    expect("creativecenter" not in _evidence_block,
+           "a browse-surface link is NOT presented as evidence about the topic")
+    expect(r.text.count("creativecenter/inspiration/topads/pc/en") == 2,
+           # once as the href, once as the visible .mono URL, in ONE result row
+           f"the browse link is rendered exactly once, in one section "
+           f"({r.text.count('creativecenter/inspiration/topads/pc/en')} occurrences)")
+    expect("intake-flag" in r.text, "flagged sources use the intake-flag class")
+    expect("st-fail" not in r.text and "es-violations" not in r.text,
+           "a research gap NEVER borrows the compliance fail styling")
+
+    # ---- research can never reach a REQUIRED brief element ---------------
+    _research.summarise_style = lambda found, **kw: (
+        {"tone": "punchy", "moment_type": "", "reference_posts": "",
+         "why_it_worked": "", "editing_patterns": "",
+         # a summariser that ignored every rule
+         "duration": "99-999s", "aspect_ratio": "1:1", "on_screen_text": "BUY NOW",
+         "hashtags": "#spam", "other_required": "invented rule"},
+        "",
+    )
+    r = client.post("/ui/campaigns/new/research",
+                    data={"research_topic": "x", "duration": "15-60s",
+                          "aspect_ratio": "9:16"})
+    expect('value="15-60s"' in r.text and "99-999s" not in r.text,
+           "a scraped duration cannot overwrite the REQUIRED duration field")
+    expect('value="9:16"' in r.text and 'value="1:1"' not in r.text,
+           "nor the REQUIRED aspect ratio")
+    for smuggled in ("BUY NOW", "#spam", "invented rule"):
+        expect(smuggled not in r.text,
+               f"a scraped {smuggled!r} never reaches a REQUIRED field")
+
+    # ---- the shortlist surfaces links and posts none of them back --------
+    _research.self_source_candidates = lambda topic, **kw: _research.CandidateShortlist(
+        topic=topic,
+        findings=[_finding("https://www.youtube.com/watch?v=abc", "Clip one"),
+                  _finding("https://www.tiktok.com/@u/video/1", "Clip two")],
+    )
+    r = client.post("/ui/campaigns/new/candidates", data={"research_topic": "acme"})
+    expect(r.status_code == 200 and "Candidate clips" in r.text,
+           "the shortlist panel renders")
+    expect("youtube.com/watch?v=abc" in r.text, "a candidate link is shown")
+    expect("never downloads third-party platform video" in r.text,
+           "the panel restates the boundary in served text")
+    expect('rel="noopener noreferrer"' in r.text and 'target="_blank"' in r.text,
+           "candidate links open out, safely")
+
+    # THE property: no shortlisted URL is inside a form that posts back here.
+    # A one-click "add this" would route a platform URL into the source path.
+    import re as _re
+    for form in _re.findall(r"<form[^>]*>.*?</form>", r.text, _re.S):
+        expect("youtube.com/watch" not in form and "tiktok.com/@u" not in form,
+               "no shortlisted URL sits inside any form on the page")
+    # Was `r.text.count("<input") == r.text.count("<input")` -- an x == x that
+    # could never fail. Replaced with the property it was pretending to check:
+    # the results list itself carries no control of any kind.
+    results_blocks = _re.findall(
+        r"<ul class='research-results'>(.*?)</ul>", r.text, _re.S)
+    expect(results_blocks, "the results list was actually rendered")
+    for block in results_blocks:
+        for control in ("<input", "<button", "<form", "<select"):
+            expect(control not in block,
+                   f"a shortlist result carries no {control}> control")
+    expect('name="source_files"' in r.text
+           and "youtube.com/watch?v=abc" not in r.text.split('name="source_files"')[1][:400],
+           "the source_files textarea is not pre-filled with a candidate link")
+
+    # And defence in depth: even pasted by hand, the downloader refuses them.
+    for finding_url in ("https://www.youtube.com/watch?v=abc",
+                        "https://www.tiktok.com/@u/video/1"):
+        expect(_fetch.classify_url(finding_url).kind == "platform",
+               f"a shortlisted link is still refused by the downloader ({finding_url})")
+
+    # ---- no key is 'not set up', not a failure ---------------------------
+    def _no_key(topic, **kw):
+        raise _research.ResearchUnavailable("FIRECRAWL_API_KEY is not set, so ...")
+
+    _research.style_references = _no_key
+    r = client.post("/ui/campaigns/new/research", data={"research_topic": "x"})
+    expect(r.status_code == 200,
+           f"a missing key is NOT an error status -- nothing failed ({r.status_code})")
+    expect("FIRECRAWL_API_KEY" in r.text, "it names the variable to set")
+    expect("Create campaign folder" in r.text,
+           "and the form is still fully usable without research")
+
+    def _boom(topic, **kw):
+        raise _research.ResearchError("Firecrawl returned HTTP 500 for this search.")
+
+    _research.style_references = _boom
+    r = client.post("/ui/campaigns/new/research", data={"research_topic": "x"})
+    expect(r.status_code == 502, f"a real research failure is a 5xx ({r.status_code})")
+    expect("nothing was pre-filled" in r.text, "and says nothing was pre-filled")
+    expect("Create campaign folder" in r.text, "the form survives a research failure")
+
+    r = client.post("/ui/campaigns/new/research", data={"research_topic": "  "})
+    expect(r.status_code == 422 and "before researching" in r.text,
+           "an empty topic is refused before any search")
+
+    _research.style_references = _real_style
+    _research.summarise_style = _real_summary
+    _research.self_source_candidates = _real_candidates
+
 
 print("\n" + "=" * 60)
 if fails:

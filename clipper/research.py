@@ -89,6 +89,18 @@ _MAX_QUERY_CHARS = 500          # Firecrawl's documented hard limit
 _DEFAULT_LIMIT = 5
 _TIMEOUT = 45.0
 
+# Appended to a self-source search. Measured, not guessed: the bare topic
+# returns articles and reviews -- 2 of 5 results were usable video -- because
+# text pages outrank clips for a plain topic query. With these words it is 4
+# of 5.
+#
+# The obvious alternative, `site:youtube.com OR site:tiktok.com ...`, scored
+# 5 of 5 and was rejected anyway: it would create a SECOND hardcoded list of
+# video platforms, maintained separately from `fetch.PLATFORM_HOSTS` and free
+# to drift from it. One list, in the module that enforces the boundary. These
+# words steer the search without asserting anything about which hosts exist.
+_CANDIDATE_QUERY_SUFFIX = "short video clip"
+
 
 class ResearchError(ClipperError):
     """Research could not be completed. Never fatal to the caller's real job."""
@@ -117,8 +129,21 @@ class ResearchSource:
     path_prefix: str = ""
     query_suffix: str = ""
     # Honest label for how well this surface answers a TOPIC query, surfaced to
-    # the user rather than smoothed over. See YOUTUBE below.
+    # the user rather than smoothed over.
     caveat: str = ""
+    # False for BROWSE surfaces -- ones whose useful pages are a JS app the
+    # search index cannot see per-topic. Measured, not assumed: a live
+    # `site:ads.tiktok.com/business/creativecenter <topic>` returns zero
+    # results, while the same query WITHOUT the topic returns the Top Ads
+    # entry points. So for these we drop the topic, return the entry points,
+    # and label them as what they are.
+    #
+    # This is load-bearing, not cosmetic. Handing the summariser a generic
+    # Creative Center landing page while telling it the subject is "Prime
+    # energy drink" invites it to write a confident sentence about a page that
+    # says nothing on the subject -- the exact invented-authority failure the
+    # red-flag states exist to prevent.
+    topic_searchable: bool = True
 
     def matches(self, url: str) -> bool:
         parsed = urlparse(url)
@@ -134,23 +159,27 @@ TIKTOK_CREATIVE_CENTER = ResearchSource(
     host="ads.tiktok.com",
     path_prefix="/business/creativecenter",
     query_suffix="top ads",
+    topic_searchable=False,
+    caveat="browse surface: entry points into Top Ads, not matches for your topic",
 )
 META_AD_LIBRARY = ResearchSource(
     key="meta_ad_library",
     label="Meta Ad Library",
     host="facebook.com",
     path_prefix="/ads/library",
+    # Topic-searchable, but the indexed pages are Ad Library SEARCH URLs whose
+    # titles are all "Ad Library - Facebook". The snippets carry the actual ad
+    # text, so there is real signal; the titles are worthless and the UI should
+    # lean on the snippet.
+    caveat="results are Ad Library search pages; the snippet carries the ad text",
 )
 YOUTUBE_TRENDING = ResearchSource(
     key="youtube_trending",
     label="YouTube",
     host="youtube.com",
     query_suffix="trending shorts",
-    # Stated rather than hidden: YouTube Trending is a BROWSE surface, not a
-    # topic-searchable index. A site:youtube.com query is a reasonable proxy
-    # and is not the curated Trending feed. Overstating this would put
-    # invented authority behind a weaker signal, which is exactly what the
-    # red-flag states exist to prevent.
+    # Genuinely topic-searchable -- verified live, returns real Shorts on the
+    # subject. Still not the curated Trending feed, and says so.
     caveat="site-restricted search, not the curated Trending feed",
 )
 
@@ -183,10 +212,21 @@ class SourceResult:
     error: str = ""
 
     @property
+    def topic_matched(self) -> bool:
+        """Whether these findings are about the TOPIC, or merely entry points
+        into a browse surface. Never inferred from the findings themselves --
+        a browse surface returning three results looks identical to a topic
+        search returning three, and that is exactly the confusion that would
+        let generic pages be presented as evidence."""
+        return self.source.topic_searchable
+
+    @property
     def flagged(self) -> bool:
         """True when this surface needs the user's attention rather than
-        having quietly produced a usable answer."""
-        return bool(self.error) or not self.findings
+        having quietly produced a usable answer. A browse surface is ALWAYS
+        flagged: it did its job, but what it returned is a starting point for
+        the user to open, not an answer about their campaign."""
+        return bool(self.error) or not self.findings or not self.topic_matched
 
     @property
     def reason(self) -> str:
@@ -194,6 +234,8 @@ class SourceResult:
             return self.error
         if not self.findings:
             return "no results from this source"
+        if not self.topic_matched:
+            return self.source.caveat or "not searchable by topic"
         return ""
 
 
@@ -207,12 +249,25 @@ class StyleResearch:
         return [f for r in self.results for f in r.findings]
 
     @property
+    def evidence(self) -> list[Finding]:
+        """Findings that are actually ABOUT the topic. This, not `findings`, is
+        what may be shown to the summariser -- browse-surface entry points are
+        links for the user to open, not evidence about their campaign."""
+        return [f for r in self.results if r.topic_matched for f in r.findings]
+
+    @property
+    def browse_links(self) -> list[Finding]:
+        """Entry points into surfaces that cannot be searched by topic. Worth
+        showing the user; never worth summarising."""
+        return [f for r in self.results if not r.topic_matched for f in r.findings]
+
+    @property
     def flagged_sources(self) -> list[SourceResult]:
         return [r for r in self.results if r.flagged]
 
     @property
     def found_anything(self) -> bool:
-        return bool(self.findings)
+        return bool(self.evidence)
 
 
 @dataclass
@@ -239,6 +294,13 @@ Transport = Callable[[str, int], dict]
 
 
 def _api_key() -> str:
+    # `.env` is loaded lazily here rather than assumed. Only `server.py` calls
+    # `load_env_file` at startup, so a CLI entry point or a direct import would
+    # otherwise report a perfectly good key as "not set up" -- the one failure
+    # mode this error message is supposed to rule out. `override=False` makes
+    # it idempotent, so calling it again after the server already did is free.
+    from . import llm_client
+    llm_client.load_env_file()
     key = (os.environ.get(API_KEY_ENV) or "").strip()
     if not key:
         raise ResearchUnavailable(
@@ -359,7 +421,12 @@ def style_references(
     results: list[SourceResult] = []
     unavailable: Optional[ResearchUnavailable] = None
     for source in RESEARCH_SOURCES:
-        query = f"site:{source.host}{source.path_prefix} {topic}"
+        query = f"site:{source.host}{source.path_prefix}"
+        # A browse surface is queried WITHOUT the topic on purpose. Including
+        # it returns zero (measured), and a source that always returns nothing
+        # is worse than useless -- it trains you to ignore the flag.
+        if source.topic_searchable:
+            query += f" {topic}"
         if source.query_suffix:
             query += f" {source.query_suffix}"
         try:
@@ -401,7 +468,7 @@ def self_source_candidates(
     topic = _clean_topic(topic)
     search = transport or _live_search
     try:
-        body = search(topic, limit)
+        body = search(f"{topic} {_CANDIDATE_QUERY_SUFFIX}", limit)
     except ResearchUnavailable:
         raise
     except ResearchError as exc:
@@ -443,8 +510,12 @@ def summarise_style(
             "creative fields were left blank for you to fill in."
         )
 
+    # `evidence`, deliberately not `findings`. Browse-surface entry points are
+    # generic landing pages; handing them over labelled with the campaign's
+    # topic is an invitation to write something confident about a page that
+    # says nothing on the subject.
     lines = [f"Topic: {research.topic}", ""]
-    for finding in research.findings:
+    for finding in research.evidence:
         lines.append(f"- [{finding.source_label}] {finding.title} — {finding.url}")
         if finding.snippet:
             lines.append(f"  {finding.snippet}")

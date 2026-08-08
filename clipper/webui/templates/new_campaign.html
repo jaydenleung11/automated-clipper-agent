@@ -31,6 +31,32 @@
   </form>
 </section>
 
+<section class="card research-form">
+  <h2>Web research (optional)</h2>
+  <p class="hint">
+    Two separate lookups, both optional and neither required to create a campaign.
+    <strong>Style reference</strong> reads official, no-login surfaces &mdash; TikTok
+    Creative Center, Meta Ad Library, YouTube &mdash; and pre-fills the creative-guidance
+    fields below. It never touches a REQUIRED brief element; those come from the
+    campaign's own document and nowhere else.
+    <strong>Candidate clips</strong> is for briefs that let you source your own footage:
+    it surfaces links for you to open. Nothing is ever downloaded here.
+  </p>
+  <form method="post" action="/ui/campaigns/new/research">
+    <label>Topic &mdash; the brand, game or product
+      <input name="research_topic" value="${research_topic}"
+             placeholder="e.g. Prime energy drink">
+    </label>
+    <div class="research-actions">
+      <button type="submit">Research style reference</button>
+      <button type="submit" formaction="/ui/campaigns/new/candidates">Find candidate clips</button>
+    </div>
+  </form>
+  <p class="hint">Leave the topic blank to use the campaign name below.</p>
+</section>
+
+${research_panel}
+
 <form class="card intake" method="post" action="/ui/campaigns/new">
   <h2>Basics</h2>
   <label>Campaign folder id <span class="req">required</span>
