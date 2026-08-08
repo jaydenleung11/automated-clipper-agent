@@ -696,6 +696,25 @@ for them as a request to revisit the reasoning first — not as a to-do.
   Both real clips now correctly report soft — they are 360x640 stretched to
   1080x1920, and genuinely are.
 
+### Permanently uncovered, by decision — not a to-do
+
+- **`trust_env=False` on the `httpx.Client` in `fetch.py` has no automated
+  test, by design.** Asserting it would mean reaching into httpx's internals.
+  This is a **standing, accepted gap, not a resolved bug**: if that keyword is
+  ever reverted, dropped in a refactor, or lost when the client construction
+  moves, **nothing in the test suite will catch it** — the suite stays fully
+  green while the client silently starts reading `~/.netrc` again and
+  attaching Basic auth to a matching host.
+  There is no mutation test to write here and no coverage to add later; the
+  only control is human attention. So: **treat any future touch to the httpx
+  client construction in this path as something to manually re-verify against
+  `~/.netrc` credential leakage.** That includes a version bump that changes
+  httpx's defaults, which would not show up as a diff in this repo at all.
+  Recorded a second time under Fixed bugs because that is where someone
+  arrives from the `fetch.py` code comment; this entry is the authoritative
+  one, and the distinction matters — the Fixed-bugs list is things that are
+  done, and this one never will be.
+
 ### Blocked on the user, not on the tool
 
 Neither of these is waiting on engineering work — don't start them speculatively.
@@ -811,8 +830,10 @@ mutation that makes the script **crash** is not good enough — the run does fai
 but it fails without naming the broken property, and in one real case only
 after making a live network request the suite should never make. Where a
 property genuinely cannot be asserted (`trust_env=False` would mean reaching
-into httpx's internals), say so in the code comment and record it in the fixed-
-bugs list below instead of writing a test that only appears to cover it.
+into httpx's internals), say so in the code comment and record it under
+**"Permanently uncovered, by decision"** in Known gaps — *not* in the
+fixed-bugs list, which is for things that are finished — instead of writing a
+test that only appears to cover it.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
 - **A downloaded asset could be silently overwritten by a local move**
@@ -834,9 +855,11 @@ bugs list below instead of writing a test that only appears to cover it.
 - **`httpx.Client` defaults to `trust_env=True`**, which reads `~/.netrc` and
   attaches Basic auth to a matching host. `fetch.py` documents itself as
   sending no credentials anywhere; `trust_env=False` makes that a property of
-  the code rather than of the user's home directory. There is deliberately no
-  test for this — asserting it would mean reaching into httpx's internals —
-  so it is recorded here instead. Do not drop the keyword.
+  the code rather than of the user's home directory. Do not drop the keyword.
+  **This one is not closed like the rest of this list** — there is deliberately
+  no test, so a regression is invisible to the suite forever. See
+  **"Permanently uncovered, by decision"** under Known gaps, which is the
+  authoritative entry and says what to do when this code is next touched.
 - **A test that patches a guard out must put it back.** `tests/test_fetch.py`
   replaced `_assert_public_host` with a no-op for the transport tests (the test
   server is on loopback, which is exactly what the guard refuses) and never

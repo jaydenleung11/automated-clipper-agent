@@ -329,6 +329,13 @@ def download_asset(
         # to be a property of the code, not of whatever happens to be in the
         # user's home directory. Also keeps proxy env vars out of a path that
         # has no business being proxied.
+        #
+        # NO TEST COVERS THIS, deliberately -- asserting it would mean reaching
+        # into httpx's internals. So if you drop, move or refactor this
+        # keyword, the suite stays green and the leak is silent. Same if an
+        # httpx upgrade changes the default, which would not appear as a diff
+        # here at all. Re-verify by hand against `~/.netrc` before changing
+        # this line. CLAUDE.md, "Permanently uncovered, by decision".
         with httpx.Client(
             follow_redirects=False, timeout=timeout, trust_env=False
         ) as client:
