@@ -89,6 +89,10 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `tests/` — standalone executable test scripts (NOT pytest; see Known gaps)
 - `config/` — `global_requirements.yaml`, `higgsfield.yaml`
 - `docs/higgsfield-protocol.md` — MCP hand-off design
+- `docs/doc-intake-agent.md` — **SCOPED, NOT BUILT.** The doc-link intake agent
+  (extractor + double-checker, per-field red-flag states, batch mode). Read it
+  before starting any of that work; it records which parts are plumbing and
+  which carry the real risk, and why a scheduled runner cannot use MCP
 - `DESIGN-NOTES.md` — the dashboard's visual direction, tokens and the reasoning
   behind them. Read before restyling anything in `webui/`
 
@@ -761,6 +765,54 @@ Neither of these is waiting on engineering work — don't start them speculative
 - `tests/test_dashboard.py` shells out to `node` to exercise `webui/static/app.js`
   headlessly against a stub DOM — that's how the MANUAL-is-not-a-pass and
   `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
+
+## Test traps: mutation-test a new test before trusting it
+
+**A green test is not evidence until you have watched it go red.** This has now
+bitten the project three separate times, in three different files, so treat it
+as a standing rule rather than a run of bad luck: **before trusting any new
+test, break the behaviour it claims to check and confirm it fails.** Reading
+the test is not enough — every one of these read perfectly well.
+
+The three:
+
+- **`OVERFLOW_TOLERANCE` deriving its own bound.** The caption-wrap regression
+  test computed its maximum line length *from the constant under test*, so it
+  held for every value of that constant, including a broken one. Fixed by
+  pinning an **absolute** 32-char bound measured off rendered frames.
+- **The `rank` bug: right property, wrong entry point.** `generate_candidates`
+  was fixed and had a passing regression test while the CLI actually went
+  through `generate_for_brief`, which carried its own copy of the same bug. The
+  test went green and the product stayed broken; it was only caught by
+  re-running the real campaign. Verify at **the entry point the product uses.**
+- **The loopback redirect test that never exercised the guard twice.** The
+  obvious way to prove the SSRF guard re-runs per redirect hop — point a
+  redirect at loopback, expect a refusal — is vacuous here, because the test
+  server *is* on loopback, so hop 0 refuses and the assertion passes without
+  the guard ever running a second time. Fixed by recording the guard's calls.
+
+Two distinct flavours, one remedy. (1) and (3) are tests **coincidentally
+satisfied by the test environment** — a constant, a fixture's address. (2) is a
+test **aimed at the wrong code path**. Reviewing by reading catches neither:
+the first two were written by someone who believed them, and the third was
+written *in direct response to a review that asked for exactly that assertion*.
+
+Practical form, cheap enough that there is no excuse:
+
+1. Write the test, watch it pass.
+2. Break the production behaviour it names — invert the condition, delete the
+   guard, restore the old bug — and confirm it fails **by name**, reporting the
+   property that broke.
+3. Restore, confirm green.
+
+A mutation that leaves the suite green means the test does not test what its
+message says. Fix the test, then re-mutate. Note step 2's "by name": a
+mutation that makes the script **crash** is not good enough — the run does fail,
+but it fails without naming the broken property, and in one real case only
+after making a live network request the suite should never make. Where a
+property genuinely cannot be asserted (`trust_env=False` would mean reaching
+into httpx's internals), say so in the code comment and record it in the fixed-
+bugs list below instead of writing a test that only appears to cover it.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
 - **A downloaded asset could be silently overwritten by a local move**
