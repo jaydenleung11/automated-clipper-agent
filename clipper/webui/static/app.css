@@ -564,6 +564,17 @@ table.compare td.status .pill { margin: 0 4px 4px 0; }
 .entry { border-top: var(--hair); padding-top: 10px; margin-top: 10px; }
 .intake label { display: block; margin: 12px 0 4px; font-family: var(--mono);
                 font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; }
+/* The one checkbox on these forms. Both `.intake label` and
+   `.add-files-form label` are block-level uppercase mono field captions, which
+   is wrong for a control whose text sits BESIDE the box and is read as a
+   sentence — so it takes the same flex-row treatment as .reset and
+   .danger-confirm. Selectors are qualified because those two rules are
+   class-plus-element and would otherwise win. */
+.intake .keep-original, .add-files-form .keep-original {
+  display: flex; align-items: flex-start; gap: 9px; margin: 10px 0 0;
+  font-family: inherit; font-size: 13px; letter-spacing: normal;
+  text-transform: none; color: var(--muted);
+}
 video { width: 100%; border: var(--rule); background: var(--ink); display: block; }
 
 /* ---- motion ------------------------------------------------------------

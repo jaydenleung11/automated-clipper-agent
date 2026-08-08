@@ -534,18 +534,55 @@ expect("Engagement" in checklist_html or "engagement" in checklist_html,
 print("\n=== intake validation: user-supplied local files only ===")
 # ==========================================================================
 
-for bad in ["https://youtube.com/watch?v=x", "http://example.com/a.mp4", "www.example.com/a.mp4"]:
+# Video-platform links stay refused FOREVER, through every path, however they
+# arrive. The campaign-asset carve-out did not touch this: a campaign organiser
+# cannot grant permission over YouTube's terms, so "the brief says I may
+# self-source" is not an argument this tool accepts.
+for bad in ["https://youtube.com/watch?v=x", "https://www.tiktok.com/@a/video/1",
+            "https://youtu.be/abc", "http://instagram.com/reel/x",
+            "https://x.com/a/status/1", "www.youtube.com/watch?v=y",
+            # The deny list is checked BEFORE the "points at a media file"
+            # allowance, so a platform URL ending in .mp4 is still refused.
+            "https://youtube.com/a.mp4"]:
     try:
         dashboard._validate_sources(bad)
         expect(False, f"{bad} refused")
     except ValueError as exc:
-        expect("never fetches" in str(exc) or "URL" in str(exc), f"{bad!r} refused as a URL")
+        expect("video platform" in str(exc), f"{bad!r} refused as a platform link")
+
+# Default-deny: an unrecognised host with nothing file-shaped about it is
+# refused too. Anything else makes the platform list a speed bump rather than
+# a boundary -- one unclassified redirect target and it is gone.
+for unknown in ["https://example.com/watch", "https://somerandomsite.net/asset"]:
+    try:
+        dashboard._validate_sources(unknown)
+        expect(False, f"{unknown} refused")
+    except ValueError as exc:
+        expect("not a known campaign asset host" in str(exc),
+               f"{unknown!r} refused as an unknown host")
+
+# Campaign-PROVIDED assets are accepted: known asset hosts, and any link
+# pointing straight at a media file.
+for good in ["https://drive.google.com/file/d/abc/view",
+             "https://www.dropbox.com/s/abc/clip.mov",
+             "https://mediasilo.com/#/project/xyz",
+             "http://cdn.some-brand.example/promo.mp4"]:
+    refs = dashboard._validate_sources(good)
+    expect(len(refs) == 1 and refs[0].is_url, f"{good!r} is accepted as a campaign asset")
+
+# A scheme-less entry is still judged on its host, not waved through as
+# "unsupported scheme" -- _URLISH_RE catches `www.`, so the classifier has to
+# be given something it can parse.
+expect(dashboard._validate_sources("www.dropbox.com/s/a/clip.mp4")[0].url
+       == "https://www.dropbox.com/s/a/clip.mp4",
+       "a scheme-less asset link is normalised to https before classification")
 
 try:
     dashboard._validate_sources("")
     expect(False, "empty source list refused")
 except ValueError as exc:
-    expect("never downloads" in str(exc), "empty source list refused, with the boundary restated")
+    expect("already on this machine" in str(exc),
+           "empty source list refused, and says what a source may be")
 
 try:
     dashboard._validate_sources(str(tmp / "nope.mp4"))
@@ -554,7 +591,134 @@ except ValueError as exc:
     expect("No such file" in str(exc), "a path that is not on this machine is refused")
 
 resolved = dashboard._validate_sources(str(source))
-expect(resolved == [source.resolve()] or resolved == [source], "a real local file is accepted")
+expect([r.path for r in resolved] == [source.resolve()]
+       or [r.path for r in resolved] == [source], "a real local file is accepted")
+expect(not resolved[0].is_url, "a local path is not mistaken for a URL")
+
+
+# ==========================================================================
+print("\n=== fetch.classify_url: the deny list is the boundary ===")
+# ==========================================================================
+from clipper import fetch as _fetch  # noqa: E402
+
+expect(_fetch.classify_url("https://vm.tiktok.com/x/").kind == "platform",
+       "a platform SUBDOMAIN is matched, not just the bare domain")
+expect(_fetch.classify_url("https://notyoutube.com/x.mp4").kind == "asset",
+       "a host merely ENDING in a platform name is not matched by accident")
+expect(_fetch.classify_url("file:///C:/evil.mp4").kind == "unsupported_scheme",
+       "non-http schemes are refused")
+expect(_fetch.classify_url("ftp://example.com/a.mp4").kind == "unsupported_scheme",
+       "ftp is refused")
+expect(_fetch.classify_url("https://DRIVE.GOOGLE.COM/file/d/a").allowed,
+       "host matching is case-insensitive")
+expect(not _fetch.classify_url("https://youtube.com/x").allowed,
+       "UrlVerdict.allowed is False for a platform link")
+
+# Every refusal reason has to be a sentence the user can act on -- these
+# strings ARE the whole explanation they get, there is no second screen.
+for sample in ["https://youtube.com/x", "https://example.com/watch", "ftp://a/b"]:
+    reason = _fetch.classify_url(sample).reason
+    expect(len(reason) > 40 and reason.endswith("."),
+           f"the refusal for {sample!r} is a real explanation ({reason[:50]!r})")
+
+
+# ==========================================================================
+print("\n=== _place_sources MOVES by default (no duplicate left behind) ===")
+# ==========================================================================
+# The brief parser only ever resolves sources that live INSIDE the campaign
+# folder (brief._resolve_sources errors on anything outside it), so the old
+# copy left a second, permanently unread file wherever the user had downloaded
+# it. Moving is the fix; --keep-original is the opt-out.
+
+_ref = lambda p: dashboard.SourceRef(path=p)
+_place_dir = tmp / "place-target"
+_place_dir.mkdir()
+_outside = tmp / "downloads" / "moved_me.mp4"
+_outside.parent.mkdir(exist_ok=True)
+_outside.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"m" * 100)
+
+_names = dashboard._place_sources([_ref(_outside)], _place_dir)
+expect(_names == ["moved_me.mp4"], f"the placed name is the basename ({_names})")
+expect((_place_dir / "moved_me.mp4").is_file(), "the file arrived in the campaign folder")
+expect(not _outside.exists(),
+       "the ORIGINAL is gone -- placement moved it rather than leaving a duplicate")
+
+_kept = tmp / "downloads" / "kept_me.mp4"
+_kept.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"k" * 100)
+dashboard._place_sources([_ref(_kept)], _place_dir, keep_original=True)
+expect((_place_dir / "kept_me.mp4").is_file(), "keep_original still places the file")
+expect(_kept.is_file(), "keep_original leaves the original exactly where it was")
+
+# Already inside the campaign folder: referenced where it sits, never moved
+# onto itself.
+_inside = _place_dir / "already_here.mp4"
+_inside.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"i" * 100)
+expect(dashboard._place_sources([_ref(_inside)], _place_dir) == ["already_here.mp4"],
+       "a file already inside the folder is referenced in place")
+expect(_inside.is_file(), "and is not moved onto itself")
+
+# Collisions are detected BEFORE anything is placed. Under a copy a mid-list
+# failure was harmless; under a move the earlier files would already be gone
+# from the paths the user typed, so a retry of the same submission could not
+# work. Both spellings: a name already on disk, and two inputs sharing one
+# basename.
+_first = tmp / "downloads" / "batch_ok.mp4"
+_first.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"a" * 100)
+_clash = tmp / "elsewhere"
+_clash.mkdir(exist_ok=True)
+_clash_file = _clash / "already_here.mp4"
+_clash_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"c" * 100)
+try:
+    dashboard._place_sources([_ref(_first), _ref(_clash_file)], _place_dir)
+    expect(False, "a colliding name is refused")
+except ValueError as exc:
+    expect("already exists" in str(exc), f"a colliding name is refused ({exc})")
+expect(_first.is_file(),
+       "NOTHING moved: the file listed before the collision is still where the user left it")
+expect(not (_place_dir / "batch_ok.mp4").exists(),
+       "and it was not placed into the campaign folder either")
+
+# A DOWNLOADED name and a local file sharing one basename. The decide phase
+# cannot reserve the downloaded name -- it is not known until the fetch returns
+# -- so without a re-check just before each move, `shutil.move` overwrote the
+# asset that had just been fetched (os.rename fails across devices, shutil
+# falls back to copy2, copy2 clobbers) and brief.md listed one name twice.
+_collide_dir = tmp / "collide"
+_collide_dir.mkdir()
+_collide_local = tmp / "downloads" / "shared_name.mp4"
+_collide_local.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"L" * 100)
+_real_download = dashboard.fetch.download_asset
+dashboard.fetch.download_asset = lambda url, cd, **kw: (
+    (Path(cd) / "shared_name.mp4").write_bytes(b"DOWNLOADED"),
+    Path(cd) / "shared_name.mp4")[1]
+try:
+    dashboard._place_sources(
+        [dashboard.SourceRef(url="https://drive.google.com/file/d/x/view"),
+         dashboard.SourceRef(path=_collide_local)],
+        _collide_dir,
+    )
+    expect(False, "a download and a local file sharing a name is refused")
+except ValueError as exc:
+    expect("already exists" in str(exc),
+           f"a download and a local file sharing a name is refused ({exc})")
+expect((_collide_dir / "shared_name.mp4").read_bytes() == b"DOWNLOADED",
+       "the downloaded asset was NOT overwritten by the colliding local move")
+expect(_collide_local.is_file(),
+       "and the local file is still where the user left it")
+dashboard.fetch.download_asset = _real_download
+
+_dupe_a = tmp / "downloads" / "same_name.mp4"
+_dupe_a.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"1" * 100)
+_dupe_b = _clash / "same_name.mp4"
+_dupe_b.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"2" * 100)
+try:
+    dashboard._place_sources([_ref(_dupe_a), _ref(_dupe_b)], _place_dir)
+    expect(False, "two inputs sharing one basename are refused")
+except ValueError as exc:
+    expect("already exists" in str(exc),
+           f"two inputs sharing one basename are refused ({exc})")
+expect(_dupe_a.is_file() and _dupe_b.is_file(),
+       "neither of the same-named inputs moved")
 
 for bad_id in ["../evil", "a/b", ".hidden", "_template", ""]:
     try:
@@ -601,15 +765,22 @@ if client is not None:
 
     r = client.get("/ui/campaigns/new")
     expect(r.status_code == 200 and "New campaign" in r.text, "intake form renders")
-    expect("never downloads" in r.text.lower() or "never downloads, fetches or scrapes" in r.text,
-           "intake form states the no-fetch boundary")
+    # The page must state the boundary that IS still enforced. It used to
+    # promise "never downloads anything", which the campaign-asset carve-out
+    # made false -- a page describing an older, stricter tool than the one
+    # running is its own kind of lie.
+    expect("video platform" in r.text.lower(), "intake form states the platform boundary")
+    expect("campaign itself provided" in r.text.lower()
+           or "campaign asset" in r.text.lower(),
+           "intake form says campaign-provided assets DO download")
 
     r = client.post("/ui/campaigns/new",
-                    data={"campaign_id": "url-test", "source_files": "https://example.com/a.mp4",
+                    data={"campaign_id": "url-test",
+                          "source_files": "https://youtube.com/watch?v=x",
                           "duration": "15-60s"},
                     follow_redirects=False)
-    expect(r.status_code == 422, f"a URL source is rejected ({r.status_code})")
-    expect("looks like a URL" in r.text, "the rejection explains the hard boundary")
+    expect(r.status_code == 422, f"a platform URL source is rejected ({r.status_code})")
+    expect("video platform" in r.text, "the rejection explains the hard boundary")
     expect(not (CAMPAIGNS / "url-test").exists(), "no folder is created for a rejected intake")
 
     r = client.post("/ui/campaigns/new",
@@ -631,7 +802,9 @@ if client is not None:
     expect(r.headers["location"] == "/ui/campaigns/second-camp", "redirect points at the new campaign")
     made = CAMPAIGNS / "second-camp"
     expect((made / "brief.md").is_file(), "brief.md was written")
-    expect((made / "outside.mp4").is_file(), "the user's file was copied into the campaign folder")
+    expect((made / "outside.mp4").is_file(), "the user's file was placed in the campaign folder")
+    expect(not new_src.exists(),
+           "intake MOVED it: no duplicate is left behind at the path the user typed")
     expect((made / "platform.txt").read_text(encoding="utf-8").strip() == "TikTok",
            "platform.txt was written")
     b2, i2 = parse_brief(made)
@@ -672,7 +845,9 @@ if client is not None:
     expect(add_location.startswith("/ui/campaigns/second-camp"),
            f"the redirect target is the campaign workspace ({add_location})")
     expect((made / "second_new_clip.mp4").is_file(),
-           "the new file was actually copied into the campaign folder")
+           "the new file was actually placed in the campaign folder")
+    expect(not second_src.exists(),
+           "add-sources MOVED it too -- the dedup fix is not intake-only")
 
     after_edit = add_brief_path.read_text(encoding="utf-8")
     expect(custom_marker in after_edit,
@@ -701,14 +876,19 @@ if client is not None:
 
     # A URL is refused through THIS endpoint specifically, not only at intake.
     r = client.post("/ui/campaigns/second-camp/sources",
-                    data={"source_files": "https://example.com/new.mp4"},
+                    data={"source_files": "https://www.tiktok.com/@a/video/1"},
                     follow_redirects=False)
-    expect(r.status_code == 422, f"a URL is refused through the add-sources endpoint ({r.status_code})")
-    expect("looks like a URL" in r.text, "the rejection explains the hard boundary")
-    expect(not (made / "new.mp4").exists(), "no file is created for a rejected URL")
+    expect(r.status_code == 422,
+           f"a platform URL is refused through the add-sources endpoint ({r.status_code})")
+    expect("video platform" in r.text, "the rejection explains the hard boundary")
+    expect(not any(made.glob("*.part")), "no partial download is left behind by a refusal")
 
     # An unknown / path-traversing campaign_id is refused, inherited for free
     # from resolve_campaign -- the same validator every other route uses.
+    # Re-created because the successful add above MOVED it: these two assertions
+    # are about the campaign id, and they would pass for the wrong reason (a
+    # missing source file) if the path they post no longer existed.
+    second_src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"z" * 300)
     r = client.post("/ui/campaigns/does-not-exist/sources",
                     data={"source_files": str(second_src)}, follow_redirects=False)
     expect(r.status_code == 404, f"an unknown campaign id is refused ({r.status_code})")

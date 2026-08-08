@@ -82,7 +82,7 @@ from fastapi.responses import (
     Response,
 )
 
-from . import llm_client, recycle
+from . import fetch, llm_client, recycle
 from .brief import parse_brief
 from .errors import BriefError
 from .media import ffprobe_path
@@ -1043,17 +1043,21 @@ def _add_menu_html(campaign_id: str) -> str:
         'aria-expanded="false" aria-controls="add-files-panel">'
         f'{_ICON_PAPERCLIP}<span>Add files</span></button>'
         '<div class="add-files-panel" id="add-files-panel">'
-        '<p class="hint">Add source footage you already have on this machine to '
-        "this campaign &mdash; copied onto disk here, exactly like intake, so a "
-        "future run can pick it up. This does NOT run candidate generation: "
+        '<p class="hint">Add source footage to this campaign &mdash; a local file '
+        "is <strong>moved</strong> into this folder and a campaign asset link "
+        "downloads into it, exactly like intake, so you are never left with a "
+        "duplicate in Downloads. Video-platform links are refused. "
+        "This does NOT run candidate generation: "
         f'run <code>python clipper.py run {esc(campaign_id)}</code> yourself '
         "afterward to have this new footage considered.</p>"
         f'<form class="add-files-form" method="post" '
         f'action="/ui/campaigns/{esc(campaign_id)}/sources">'
-        '<label for="add-files-input">Local file path(s) already on this machine, '
-        "one per line</label>"
+        '<label for="add-files-input">Local file path(s), or campaign asset '
+        "link(s), one per line</label>"
         '<textarea id="add-files-input" name="source_files" rows="3" required '
         'placeholder="C:\\path\\to\\new_clip.mp4"></textarea>'
+        '<label class="keep-original"><input type="checkbox" name="keep_original" '
+        'value="yes"> Keep the file where it is (copy instead of move)</label>'
         '<button type="submit">Add to campaign</button>'
         "</form></div></div></div>"
     )
@@ -1659,11 +1663,18 @@ def _render_new_campaign_form(
 
     banner = _banner("danger", error) if error else ""
     paste_notice = _banner("warn", notice) if notice else ""
+    # Not a `_INTAKE_TEXT_FIELDS` entry -- it is a checkbox, not a text value --
+    # but it still has to survive an error redisplay. An unticked box on the
+    # retry would quietly turn a "keep my original" submission into a move,
+    # which is precisely the kind of silent substitution the user cannot see
+    # until their file is gone from where they left it.
+    keep_original = " checked" if src.get("keep_original") == "yes" else ""
     body = render(
         "new_campaign.html",
         campaigns_dir=esc(campaigns_dir()),
         pasted_text=esc(pasted_text),
         paste_notice=paste_notice,
+        keep_original_checked=keep_original,
         **template_values,
     )
     return page(
@@ -1699,9 +1710,38 @@ async def new_campaign_submit(request: Request) -> Response:
         return _new_campaign_error(f"Could not create the campaign folder: {exc}", values)
 
     try:
-        names = _place_sources(sources, campaign_dir)
+        names = _place_sources(
+            sources, campaign_dir, keep_original=values.get("keep_original") == "yes"
+        )
     except (OSError, ValueError) as exc:
-        return _new_campaign_error(f"Could not place the source footage: {exc}", values)
+        # The folder was created a moment ago and placement then failed. If
+        # nothing landed in it, remove it so the same campaign id is free to
+        # retry -- otherwise the user's second attempt fails on "already
+        # exists" for a folder they never got to use. If something DID land
+        # (a download that succeeded before a later one failed), keep it and
+        # say so: silently recycling a folder that now holds the user's own
+        # footage is the one outcome worse than a confusing error.
+        try:
+            leftovers = sorted(p.name for p in campaign_dir.iterdir())
+        except OSError:
+            leftovers = []
+        if not leftovers:
+            # Best-effort: failing to tidy up must not turn a 422 the user can
+            # act on into a 500 that tells them nothing.
+            try:
+                campaign_dir.rmdir()
+            except OSError:
+                pass
+            note = ""
+        else:
+            note = (
+                f" The folder {campaign_id!r} was created and still holds: "
+                f"{', '.join(leftovers)}. Delete it from the campaign list, or "
+                "pick a different id, before retrying."
+            )
+        return _new_campaign_error(
+            f"Could not place the source footage: {exc}{note}", values
+        )
 
     (campaign_dir / "brief.md").write_text(
         _brief_markdown(values, names, duration), encoding="utf-8"
@@ -1784,53 +1824,185 @@ def _validate_new_campaign_id(raw: str) -> str:
     raise ValueError(f"A campaign folder named {raw!r} already exists.")
 
 
-def _validate_sources(raw: str) -> list[Path]:
-    """Local paths only. Anything URL-shaped is refused, permanently."""
+@dataclass(frozen=True)
+class SourceRef:
+    """One requested source: a local file, or a campaign-provided asset URL.
+
+    Two fields rather than a bare `str` because the two are placed by
+    completely different mechanisms (a filesystem move vs. a network fetch)
+    and must not be told apart by re-parsing the string at each step.
+    Exactly one of `path` / `url` is ever set.
+    """
+
+    path: Optional[Path] = None
+    url: str = ""
+
+    @property
+    def is_url(self) -> bool:
+        return bool(self.url)
+
+
+def _validate_sources(raw: str) -> list[SourceRef]:
+    """Local paths, plus CAMPAIGN-PROVIDED asset URLs.
+
+    URLs are classified by `fetch.classify_url` and only campaign asset hosts
+    (or a link straight at a media file) are accepted. A video-platform link is
+    still refused here, permanently, and so is anything unrecognised -- see
+    `clipper/fetch.py` for why the deny list, not the caller's word about where
+    a link came from, is what enforces that.
+
+    Nothing is fetched at this point: the campaign folder may not exist yet,
+    and downloads go straight into it. This only decides what each entry IS.
+    """
     entries = [line.strip().strip('"') for line in raw.splitlines() if line.strip()]
     if not entries:
         raise ValueError(
             "At least one source footage file is required. Give the path to a file "
-            "already on this machine -- this tool never downloads or sources footage."
+            "already on this machine, or a link to an asset the campaign itself "
+            "provided."
         )
-    out: list[Path] = []
+    out: list[SourceRef] = []
     for entry in entries:
         if _URLISH_RE.match(entry):
-            raise ValueError(
-                f"{entry!r} looks like a URL. This tool never fetches, scrapes or "
-                "downloads footage. Download it yourself first, then give the local "
-                "path to the file."
-            )
+            # `www.example.com/x.mp4` has no scheme, so classify_url would call
+            # it an unsupported scheme rather than judge the host. The regex
+            # already decided this is URL-shaped; give the classifier something
+            # it can parse.
+            candidate = entry if "://" in entry else "https://" + entry
+            verdict = fetch.classify_url(candidate)
+            if not verdict.allowed:
+                raise ValueError(f"{entry!r} cannot be downloaded: {verdict.reason}")
+            out.append(SourceRef(url=candidate))
+            continue
         path = Path(entry).expanduser()
         path = path.resolve() if path.is_absolute() else (Path.cwd() / path).resolve()
         if not path.is_file():
             raise ValueError(f"No such file on this machine: {path}")
         if path.stat().st_size == 0:
             raise ValueError(f"Source file is empty (0 bytes): {path}")
-        out.append(path)
+        out.append(SourceRef(path=path))
     return out
 
 
-def _place_sources(sources: list[Path], campaign_dir: Path) -> list[str]:
-    """Copy user-supplied files into the campaign folder. Never fetches anything."""
+def _place_sources(
+    sources: list[SourceRef], campaign_dir: Path, keep_original: bool = False
+) -> list[str]:
+    """Put requested sources into the campaign folder.
+
+    Local files MOVE by default rather than copying. `brief._resolve_sources`
+    errors on any source that resolves outside the campaign folder, so the copy
+    left the user holding two identical files of which only one was ever
+    reachable -- the one in Downloads was pure litter. `keep_original=True`
+    copies instead, for the rare case where the file has to stay where it is
+    as well.
+
+    Campaign asset URLs stream straight into the campaign folder via
+    `fetch.download_asset`, which is the same dedup argument one step earlier:
+    with no staging directory there is no second copy to reason about.
+    `keep_original` does not apply to them -- there is no "original" on this
+    machine to keep. The URL was already classified by `_validate_sources`;
+    `download_asset` re-classifies anyway, on every redirect hop.
+
+    Nothing outside this folder reads the original path after placement:
+    brief.md records the destination BASENAME only (see `_brief_markdown` and
+    `_add_sources_to_brief`), and the parser resolves it against the campaign
+    folder. So the original location is not referenced anywhere once the file
+    has been placed, which is what makes moving it safe.
+
+    Every destination is checked for a collision BEFORE the first file is
+    placed. Under a copy a mid-list failure was harmless -- the originals were
+    all still sitting there to retry with. Under a move it is not: whatever
+    already relocated is gone from the path the user typed, so resubmitting the
+    same form would fail on "no such file". Pre-checking makes the one
+    foreseeable failure happen while nothing has moved yet, and the error for
+    an unforeseeable one (a permission error part-way down the list) names the
+    files that did move so the user is not left guessing.
+    """
     root = campaign_dir.resolve()
-    names: list[str] = []
-    for path in sources:
+
+    # ---- decide what every entry is, writing nothing ----------------------
+    names: list[str] = [""] * len(sources)
+    moves: list[tuple[int, Path, Path]] = []
+    fetches: list[tuple[int, str]] = []
+    taken: set[Path] = set()
+    for index, ref in enumerate(sources):
+        if ref.is_url:
+            fetches.append((index, ref.url))
+            continue
+        path = ref.path
+        if path is None:
+            # Not reachable through `_validate_sources`, which always sets one
+            # of the two. Raised rather than asserted so it survives `-O` and
+            # arrives as the same ValueError every other refusal here uses.
+            raise ValueError("A source entry had neither a local path nor a URL.")
         try:
             # Already inside the campaign folder: reference it where it sits,
-            # subdirectory and all, rather than copying it a second time.
-            names.append(path.relative_to(root).as_posix())
+            # subdirectory and all, rather than placing it a second time.
+            names[index] = path.relative_to(root).as_posix()
             continue
         except ValueError:
             pass
         dest = campaign_dir / path.name
-        if dest.exists():
+        # `dest.exists()` alone was enough while each file was placed before
+        # the next was checked; hoisting the checks above the placement means
+        # two different paths sharing one basename have to be caught here too.
+        if dest.exists() or dest in taken:
             raise ValueError(f"{dest.name} already exists in the campaign folder.")
-        shutil.copy2(path, dest)
-        names.append(dest.name)
+        taken.add(dest)
+        moves.append((index, path, dest))
+
+    # ---- fetch BEFORE moving ---------------------------------------------
+    # Downloads are the step that actually fails (network, auth, a share link
+    # that turns out to be a preview page). Local moves are near-certain once
+    # pre-checked. Doing the risky half first means a failure leaves the user's
+    # own files exactly where they typed them, so the same form resubmits
+    # cleanly -- whereas a download that failed AFTER the moves would have
+    # relocated irreplaceable footage into a campaign that then errored out.
+    # A re-download costs bandwidth; a file the user can no longer find where
+    # they left it costs trust.
+    for index, url in fetches:
+        try:
+            downloaded = fetch.download_asset(url, campaign_dir)
+        except fetch.FetchError as exc:
+            raise ValueError(str(exc)) from exc
+        names[index] = downloaded.name
+        # A downloaded name was NOT knowable during the decide phase above, so
+        # it could not be reserved there. Without this, a submission pairing
+        # `https://.../clip.mp4` with a local `clip.mp4` passed every check and
+        # then had `shutil.move` overwrite the asset it had just fetched --
+        # `os.rename` fails across devices, shutil falls back to copy2, and
+        # copy2 clobbers. brief.md ended up listing one name twice.
+        taken.add(downloaded)
+
+    verb = "copy" if keep_original else "move"
+    placed: list[str] = []
+    for index, path, dest in moves:
+        # Re-checked immediately before the move rather than trusting the
+        # decide phase: fetches have run since then, and this is the last
+        # instant at which the destination can be observed rather than assumed.
+        if dest.exists():
+            raise ValueError(
+                f"{dest.name} already exists in the campaign folder -- a "
+                "downloaded asset and a local file cannot share one name."
+            )
+        try:
+            if keep_original:
+                shutil.copy2(path, dest)
+            else:
+                shutil.move(str(path), str(dest))
+        except OSError as exc:
+            done = f" Already {verb}d into it: {', '.join(placed)}." if placed else ""
+            raise ValueError(
+                f"Could not {verb} {path.name} into the campaign folder: {exc}.{done}"
+            ) from exc
+        placed.append(dest.name)
+        names[index] = dest.name
     return names
 
 
-def _add_sources_to_brief(campaign_dir: Path, raw_paths: str) -> tuple[list[str], list[str]]:
+def _add_sources_to_brief(
+    campaign_dir: Path, raw_paths: str, keep_original: bool = False
+) -> tuple[list[str], list[str]]:
     """Add REAL new source footage to an EXISTING campaign.
 
     Returns `(new_names, combined_names)`. Raises `ValueError` on anything that
@@ -1849,7 +2021,8 @@ def _add_sources_to_brief(campaign_dir: Path, raw_paths: str) -> tuple[list[str]
     including anything hand-edited -- survives untouched.
 
     Reuses `_validate_sources` and `_place_sources` exactly as intake does, so
-    URL refusal and the "no multipart, paths only" rule apply here for free.
+    URL refusal, the "no multipart, paths only" rule and the move-by-default
+    placement all apply here for free.
     """
     brief_path = campaign_dir / "brief.md"
     try:
@@ -1865,7 +2038,7 @@ def _add_sources_to_brief(campaign_dir: Path, raw_paths: str) -> tuple[list[str]
         raise ValueError("Could not read this campaign's brief.md.")
 
     sources = _validate_sources(raw_paths)
-    new_names = _place_sources(sources, campaign_dir)
+    new_names = _place_sources(sources, campaign_dir, keep_original=keep_original)
 
     # Same expression `_place_sources` uses internally for a file already
     # placed in the campaign folder, applied to the sources the brief already
@@ -1987,12 +2160,18 @@ async def campaign_add_sources(campaign_id: str, request: Request) -> Response:
 
     form = await form_values(request)
     try:
-        new_names, _combined = _add_sources_to_brief(campaign_dir, form.get("source_files", ""))
+        new_names, _combined = _add_sources_to_brief(
+            campaign_dir,
+            form.get("source_files", ""),
+            keep_original=form.get("keep_original") == "yes",
+        )
     except ValueError as exc:
         return error_page(422, "Could not add source footage", str(exc))
 
+    moved = "left in place and copied" if form.get("keep_original") == "yes" else "moved"
     notice = (
-        f"Added {', '.join(new_names)} to this campaign's source footage. "
+        f"Added {', '.join(new_names)} to this campaign's source footage "
+        f"({moved} into the campaign folder). "
         "This is NOT automatically considered for candidate generation -- run "
         f"python clipper.py run {campaign_dir} yourself to have it considered."
     )

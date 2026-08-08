@@ -6,11 +6,51 @@ Vyro). Takes user-supplied campaign briefs + source footage, generates short-for
 clip candidates that comply with campaign requirements, and lets the user
 conversationally refine clips before manually posting/submitting themselves.
 
-**Hard boundary, never changes:** this tool never auto-scrapes campaign platforms,
-never auto-sources content from the internet, never auto-submits/auto-posts anywhere.
-Everything runs on user-supplied files and briefs; human review is always the final
-step before anything goes public. Political clipping campaigns are explicitly out of
-scope — not building that.
+**Hard boundary:** this tool never auto-scrapes campaign platforms, never
+downloads third-party platform video, never auto-submits/auto-posts anywhere.
+Human review is always the final step before anything goes public. Political
+clipping campaigns are explicitly out of scope — not building that.
+
+**AMENDED 2026-08-08, deliberately, by the user — the boundary used to read
+"never auto-sources content from the internet" and refused every URL at
+intake.** That was one rule doing two jobs: (1) don't become a third-party
+video scraper, and (2) don't fetch anything at all. Only (1) was ever the real
+constraint; (2) was the cheap way to guarantee it, and the cost landed on the
+wrong case — the campaign organiser's OWN asset links (the Drive folder, the
+MediaSilo link, the direct `.mp4` named in the brief) are the material the
+campaign is *asking* you to clip, and hand-carrying each one through a browser
+bought no safety. See `clipper/fetch.py`, whose module docstring is the
+authoritative statement of the new rule.
+
+What enforces (1) now is **`fetch.PLATFORM_HOSTS`, a deny list checked by
+host** — not a judgement about who pasted the link. Provenance is unknowable by
+the time a string reaches the code, and a rule that depends on the caller being
+honest is not a rule. Three properties are load-bearing and must not be
+loosened:
+
+- **Deny beats allow.** The platform check runs BEFORE the "points at a media
+  file" allowance, so `youtube.com/x.mp4` is still refused. Reversing that
+  order silently reopens the whole thing.
+- **Default-deny.** An unrecognised host is refused, not allowed. If unknown
+  hosts were permitted the deny list would be decorative — one unclassified
+  redirect target and it is gone.
+- **Every redirect hop is re-classified**, not just the URL we were handed.
+  Otherwise a shortener (or an asset host that 302s onward) is a one-hop bypass.
+
+A campaign brief permitting self-sourcing does **not** unlock platform
+downloads: that permission is the organiser's to give and the platform's terms
+are not, and programmatic recurring downloads across many campaigns is exactly
+the pattern abuse-detection is built to catch. A human occasionally saving one
+clip by hand is a different risk profile — still available to the user, still
+not something this tool does for them. Searching for and *surfacing* candidate
+links is fine; downloading them is not.
+
+Also enforced in `fetch.py`: an SSRF guard (private/loopback/link-local
+addresses refused, since a brief is untrusted text and this runs on the user's
+own machine), a size cap, a `.part`-then-rename write so an interrupted
+download can never be picked up as footage, and `NotDirectlyDownloadable` as a
+distinct type for the MediaSilo review-page case — that is "fetch this one
+yourself", not a failure.
 
 ## Repo layout (actual)
 All Python lives in the `clipper/` package, not at top level. When project docs say
@@ -28,6 +68,11 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `clipper/dashboard.py` — the `/ui` router: campaign list, workspace, compare view
 - `clipper/webui/` — `templates/` (`string.Template`, not Jinja) + `static/`
 - `clipper/polish.py` — the Higgsfield manifest hand-off (built, parked on credits)
+- `clipper/fetch.py` — downloads CAMPAIGN-PROVIDED assets straight into a
+  campaign folder. The one narrow hole in the sourcing boundary; its module
+  docstring is the authoritative statement of what may and may not be fetched.
+  `classify_url` is pure and offline, so it is cheap to call on every redirect
+  hop as well as on user input
 - `clipper/transcript_terms.py` — warns when ASR appears to have MISHEARD a
   REQUIRED term (brand names above all). Advisory; `TermCheck` has no blocking
   flag. Compares required on-screen text and mentions only — see the module
@@ -473,6 +518,28 @@ model as a tool message, so it can self-correct inside the same turn. Don't
 
 ## Non-negotiable invariants (do not "simplify" these away)
 
+- **Sources are MOVED into the campaign folder, never copied** (`_place_sources`
+  in `dashboard.py`, both intake and the "+ → Add files" path). `keep_original`
+  is the opt-in escape hatch, exposed as a checkbox on both forms. The reason is
+  not tidiness: `brief._resolve_sources` **errors** on any source that resolves
+  outside the campaign folder, so a copy left the user holding two identical
+  files of which only one was ever readable by the tool. The one in Downloads
+  was pure litter. Campaign asset URLs are the same argument one step earlier —
+  `fetch.download_asset` streams straight into the campaign folder, so there is
+  no staging directory and nothing to deduplicate.
+  Two consequences that must survive any refactor:
+  * **All destinations are collision-checked BEFORE the first file moves.**
+    Under a copy a mid-list failure was harmless — the originals were still
+    there to retry with. Under a move they are gone from the paths the user
+    typed, so the same form could not be resubmitted.
+  * **Downloads run BEFORE local moves.** Network is the step that fails; a
+    move is near-certain once pre-checked. Failing first leaves the user's own
+    irreplaceable footage exactly where they left it. A re-download costs
+    bandwidth; a file the user can no longer find costs trust.
+  On placement failure, intake removes the new campaign folder **only if it is
+  empty**, so the id is free to retry — and if something did land, it keeps the
+  folder and names the contents rather than recycling footage silently.
+
 - **Always re-render from original source footage, never from the last render.**
   Settings accumulate in `clip_state.py`; the clip is rebuilt from source every edit
   turn. This is why 20 rounds of "make it a bit shorter" cost no generation loss.
@@ -696,6 +763,39 @@ Neither of these is waiting on engineering work — don't start them speculative
   `partial`-rendering rules are enforced client-side. It needs `node` on PATH.
 
 ## Fixed bugs worth knowing about (don't reintroduce)
+- **A downloaded asset could be silently overwritten by a local move**
+  (`_place_sources`). The decide phase reserves every local destination in
+  `taken`, but a downloaded name is not knowable until the fetch returns, so it
+  could not be reserved there — and fetches run first. A submission pairing
+  `https://.../clip.mp4` with a local `clip.mp4` passed every check, then
+  `shutil.move` clobbered the asset just fetched (`os.rename` fails across
+  devices, shutil falls back to `copy2`, `copy2` overwrites), and brief.md
+  listed one name twice. Fixed on both sides: fetched paths are added to
+  `taken`, AND `dest.exists()` is re-checked immediately before each move —
+  the last instant at which the destination can be observed rather than
+  assumed. Mutation-tested (3 assertions).
+- **`_safe_filename` truncated after appending the extension.** `name[:120]`
+  on a long `Content-Disposition` filename dropped the `.mp4` it had just
+  added, so a successful download landed extension-less and
+  `brief._resolve_sources` would not treat it as media. Truncate the STEM,
+  then re-attach the suffix. Mutation-tested (3 assertions).
+- **`httpx.Client` defaults to `trust_env=True`**, which reads `~/.netrc` and
+  attaches Basic auth to a matching host. `fetch.py` documents itself as
+  sending no credentials anywhere; `trust_env=False` makes that a property of
+  the code rather than of the user's home directory. There is deliberately no
+  test for this — asserting it would mean reaching into httpx's internals —
+  so it is recorded here instead. Do not drop the keyword.
+- **A test that patches a guard out must put it back.** `tests/test_fetch.py`
+  replaced `_assert_public_host` with a no-op for the transport tests (the test
+  server is on loopback, which is exactly what the guard refuses) and never
+  restored it, so nothing covered the guard re-running per redirect hop.
+  Note the obvious repair — redirect onto loopback and expect a refusal — is
+  **vacuous**: the entry point is already loopback, so it is refused on hop 0
+  and passes without the guard ever running twice. Confirmed by mutation. The
+  working version records the guard's calls and asserts it ran on every hop.
+  Same trap in the per-hop *classification* test: catching only `UrlRefused`
+  let a regression escape as an uncaught exception, crashing the script after
+  a live request to youtube.com instead of naming the broken property.
 - **ffmpeg's context pointer made the same failure render as different bytes
   every load.** ffmpeg tags log lines with the address of the context that
   emitted them (`[mov,mp4,... @ 000001c42c1ff780] moov atom not found`); it

@@ -2,9 +2,14 @@
   <h1>New campaign</h1>
   <p class="hint">
     Creates a folder under <code>${campaigns_dir}</code> with a <code>brief.md</code>
-    the parser can read back. Everything is user-supplied: give the path to footage
-    that is <strong>already on this machine</strong>. This tool never downloads,
-    fetches or scrapes anything, and a URL here is refused rather than followed.
+    the parser can read back. Give the path to footage that is
+    <strong>already on this machine</strong>, or a link to an asset the
+    <strong>campaign itself provided</strong> (Drive, Dropbox, MediaSilo, a direct
+    file link) &mdash; those download straight into the campaign folder.
+    Links to <strong>video platforms</strong> &mdash; YouTube, TikTok, Instagram and
+    the like &mdash; are refused permanently, even when a brief says you may source
+    your own clips: that permission is the campaign organiser's to give, and the
+    platform's terms are not. Save those yourself and add the local file.
   </p>
 </section>
 
@@ -45,13 +50,18 @@
   <label>Payout structure
     <input name="payout" placeholder="per 1k views - for your own tracking, not used by the tool" value="${v_payout}">
   </label>
-  <label>Source footage &mdash; local file path(s), one per line <span class="req">required</span>
+  <label>Source footage &mdash; local path or campaign asset link, one per line <span class="req">required</span>
     <textarea name="source_files" rows="3" required
-              placeholder="C:\Users\you\Videos\interview_raw.mp4"></textarea>
-    <em>Files you downloaded yourself. Each is copied into the campaign folder, because
-        the brief parser only resolves sources that live inside it. Nothing is fetched.
-        Never pre-filled by the paste-brief proposal above &mdash; you always type this
-        yourself.</em>
+              placeholder="C:\Users\you\Videos\interview_raw.mp4&#10;https://drive.google.com/&hellip;"></textarea>
+    <em>A local file is <strong>moved</strong> into the campaign folder, and a campaign
+        asset link downloads straight into it &mdash; either way there is no second copy
+        left anywhere, because the brief parser only resolves sources that live inside
+        the folder. A video-platform link is refused. Never pre-filled by the
+        paste-brief proposal above &mdash; you always type this yourself.</em>
+  </label>
+  <label class="keep-original">
+    <input type="checkbox" name="keep_original" value="yes"${keep_original_checked}>
+    Keep the originals where they are (copy instead of move)
   </label>
 
   <h2>REQUIRED elements <span class="hint">breaking these is what gets a submission rejected</span></h2>

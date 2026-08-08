@@ -34,6 +34,15 @@ python-dotenv>=1.0
 fastapi>=0.115            # POST /chat/{campaign_id}, localhost only, no auth
 uvicorn[standard]>=0.30   # ASGI server; bound to 127.0.0.1
 
+# --- Campaign-provided asset downloads ---------------------------------------
+# clipper/fetch.py streams organiser-supplied assets (Drive/Dropbox/MediaSilo/
+# direct file links) into the campaign folder. Already present transitively via
+# `openai`, but declared because this project imports it DIRECTLY now -- an
+# undeclared direct import is one dependency bump away from a runtime failure.
+# Needs manual redirect handling (every hop is re-classified against the
+# video-platform deny list), which is why the stdlib was not enough.
+httpx>=0.27
+
 # NOTE ON ffmpeg-python:
 # Deliberately NOT used. It is effectively unmaintained (last release 2019) and
 # swallows ffmpeg's stderr, which makes "why did this cut fail" nearly
