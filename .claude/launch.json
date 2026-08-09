@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "clipper-dashboard",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "clipper.server"],
+      "port": 8756
+    }
+  ]
+}
