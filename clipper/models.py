@@ -67,6 +67,12 @@ class RequiredElements:
     on_screen_text: Optional[str] = None
     hashtags: list[str] = field(default_factory=list)
     mentions: list[str] = field(default_factory=list)
+    # Verbatim FTC/sponsorship disclosure the brief mandates, or None. Lives in
+    # the POST CAPTION, not the video, so `compliance.py` cannot check it --
+    # `post_caption.verify_caption` is what enforces it. None means the brief
+    # named none, which is NOT the same as "none is needed": see
+    # `CaptionSpec.payout_without_disclosure`.
+    disclosure: Optional[str] = None
     # Any other REQUIRED lines pasted verbatim from the campaign doc.
     other: list[str] = field(default_factory=list)
 
@@ -76,6 +82,10 @@ class CreativeGuidance:
     tone: Optional[str] = None
     moment_type: Optional[str] = None
     cta: Optional[str] = None
+    # How the brief wants the post's caption/description written. Flexible
+    # guidance, not a REQUIRED element -- the required parts of a caption are
+    # the hashtags, mentions and disclosure above.
+    caption_guidelines: Optional[str] = None
 
 
 @dataclass

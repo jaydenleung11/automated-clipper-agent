@@ -108,6 +108,11 @@ ${research_panel}
   <label>Required hashtags / tags
     <input name="hashtags" placeholder="#acme #ad @acme" value="${v_hashtags}">
   </label>
+  <label>Required disclosure (FTC / sponsorship)
+    <input name="disclosure" placeholder="#ad" value="${v_disclosure}">
+    <em>Exact wording only if the brief specifies one. Leave blank if it does not &mdash;
+        this tool never invents a disclosure, and flags a paying campaign that has none.</em>
+  </label>
   <label>Other hard requirements (one per line, pasted verbatim)
     <textarea name="other_required" rows="3">${v_other_required}</textarea>
   </label>
@@ -116,6 +121,10 @@ ${research_panel}
   <label>Tone / vibe <input name="tone" value="${v_tone}"></label>
   <label>What kind of moment to clip <input name="moment_type" value="${v_moment_type}"></label>
   <label>CTA to include <input name="cta" value="${v_cta}"></label>
+  <label>Caption / description guidelines
+    <input name="caption_guidelines" value="${v_caption_guidelines}"
+           placeholder="how the brief wants the post text written">
+  </label>
 
   <h2>Style reference</h2>
   <p class="hint">

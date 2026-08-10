@@ -71,6 +71,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from fastapi import APIRouter, Request
@@ -82,8 +83,9 @@ from fastapi.responses import (
     Response,
 )
 
-from . import fetch, llm_client, recycle, research
+from . import fetch, llm_client, post_caption, recycle, research
 from .brief import parse_brief
+from .compliance import Status
 from .errors import BriefError
 from .media import ffprobe_path
 from .requirements_config import load_global_requirements, manual_checklist
@@ -1615,7 +1617,8 @@ def _nav(active: str) -> str:
 _INTAKE_TEXT_FIELDS = (
     "campaign_id", "campaign_name", "source_platform", "target_platforms",
     "payout", "duration", "aspect_ratio", "required_audio", "on_screen_text",
-    "hashtags", "other_required", "tone", "moment_type", "cta",
+    "hashtags", "disclosure", "other_required", "tone", "moment_type", "cta",
+    "caption_guidelines",
     "reference_posts", "why_it_worked", "editing_patterns", "candidate_count",
     "avoid",
 )
@@ -2301,6 +2304,7 @@ def _brief_markdown(values: dict, source_names: list[str], duration: str) -> str
     )
     parts.append(_field("Required on-screen text/captions", values.get("on_screen_text", "")))
     parts.append(_field("Required hashtags/tags", values.get("hashtags", "")))
+    parts.append(_field("Required disclosure (FTC/sponsorship)", values.get("disclosure", "")))
     parts.append(_field("Required format/aspect ratio", values.get("aspect_ratio", "") or "9:16"))
     parts.append(_field("Min/max duration", duration))
     parts.append(other)
@@ -2308,6 +2312,7 @@ def _brief_markdown(values: dict, source_names: list[str], duration: str) -> str
     parts.append(_field("Tone/vibe", values.get("tone", "")))
     parts.append(_field("What kind of moment to clip", values.get("moment_type", "")))
     parts.append(_field("CTA to include (if any)", values.get("cta", "")))
+    parts.append(_field("Caption/description guidelines", values.get("caption_guidelines", "")))
     parts.append("\n---\n\n## Style reference\n")
     parts.append(_field("Reference post(s) looked at", values.get("reference_posts", "")))
     parts.append(_field("Why it went viral / worked", values.get("why_it_worked", "")))
@@ -2662,12 +2667,161 @@ def campaign_page(campaign_id: str, fragment: int = 0, notice: str = "") -> HTML
     )
 
 
+def _caption_panel_html(
+    campaign_id: str,
+    clip_id: str,
+    draft: "post_caption.CaptionDraft",
+    spec: "post_caption.CaptionSpec",
+) -> str:
+    """The caption to paste, its verdict, and how it got that way.
+
+    PINNED rather than tabbed, deliberately. The rule on this page is that
+    only panels which cannot express a failing verdict get a tab, and this one
+    can: a missing required hashtag is a FAIL and an unaddressed FTC
+    disclosure is a MANUAL. Behind a tab, either could be closed and never
+    seen -- and unlike the compliance panel's checks, these are the elements
+    that are NOT in the video file, so nothing else on the page would catch
+    them.
+
+    Uses the compliance status classes ON PURPOSE, unlike the research panel:
+    these ARE brief-compliance verdicts about REQUIRED elements, just ones
+    living in the caption instead of the pixels. Same axis, same vocabulary.
+    """
+    issues_html = ""
+    if draft.issues:
+        rows = "".join(
+            f'<tr><td><span class="pill {element_status_class(i.status)}">'
+            f"{esc(i.status)}</span></td>"
+            f"<th>{esc(i.element)}</th><td>{esc(i.detail)}"
+            + (f'<br><span class="hint">{esc(i.action)}</span>' if i.action else "")
+            + "</td></tr>"
+            for i in draft.issues
+        )
+        issues_html = f'<table class="report">{rows}</table>'
+    else:
+        issues_html = (
+            '<p class="hint"><span class="pill es-clean">PASS</span> '
+            "Every required hashtag, mention and disclosure the brief names is "
+            "present in the text below, checked verbatim.</p>"
+        )
+
+    provenance: list[str] = []
+    if draft.appended:
+        provenance.append(
+            "Added by the tool because the generated hook left them out: "
+            f"<code>{esc(' '.join(draft.appended))}</code>."
+        )
+    if draft.removed:
+        provenance.append(
+            "Removed as not in the brief: "
+            f"<code>{esc(' '.join(draft.removed))}</code>. The brief decides "
+            "which tags this post carries."
+        )
+    if draft.model_wrote_hook and draft.provider_label:
+        provenance.append(f"Opening line written by {esc(draft.provider_label)}.")
+    elif not draft.model_wrote_hook:
+        provenance.append(
+            "Opening line taken mechanically from the transcript &mdash; no model "
+            "wrote it. It may carry a speech-recognition mistake, so read it "
+            "before posting."
+        )
+    provenance_html = (
+        '<ul class="caption-provenance"><li>'
+        + "</li><li>".join(provenance)
+        + "</li></ul>"
+        if provenance else ""
+    )
+
+    limit = spec.char_limit
+    counter = (
+        f'<span class="caption-count">{len(draft.text)}'
+        + (f" / {limit}" if limit else "")
+        + " characters</span>"
+    )
+
+    return (
+        '<section class="card caption-panel" id="caption-panel">'
+        "<h2>Post caption &mdash; copy this when you post</h2>"
+        '<p class="hint">The hashtags, mentions and any disclosure are REQUIRED '
+        "brief elements that live here rather than in the video file, so this is "
+        "where they are actually satisfied. The tool guarantees them in the text; "
+        "the opening line is a suggestion and rewriting it in your own voice is "
+        "encouraged. Nothing here is sent anywhere &mdash; you copy it and paste it "
+        "yourself.</p>"
+        f"{issues_html}"
+        f'<textarea class="caption-text" id="caption-text" readonly rows="8">'
+        f"{esc(draft.text)}</textarea>"
+        '<div class="caption-actions">'
+        '<button type="button" class="btn" id="caption-copy" '
+        'data-copy-target="caption-text">Copy caption</button>'
+        f"{counter}"
+        f'<form method="post" action="/ui/campaigns/{esc(campaign_id)}/clips/'
+        f'{esc(clip_id)}/caption">'
+        '<button type="submit" class="btn btn-small">Rewrite the hook with the '
+        "model</button></form>"
+        "</div>"
+        f"{provenance_html}"
+        "</section>"
+    )
+
+
+def _clip_caption(campaign_dir: Path, clip, *, use_model: bool):
+    """Build the caption draft for a clip. Returns `(draft, spec)` or `(None, None)`.
+
+    Offline by default. `assemble` is pure and instant, so the panel renders on
+    every page load with the required tokens already guaranteed and verified;
+    calling a provider on every clip view would put a network round trip and a
+    slice of a free-tier quota in the path of simply looking at a clip. The
+    model-written hook is opt-in, behind the button.
+    """
+    try:
+        brief, issues = parse_brief(campaign_dir)
+    except BriefError:
+        return None, None
+    if brief is None:
+        return None, None
+
+    candidate = SimpleNamespace(transcript_text=clip.transcript_text or "")
+    spec = post_caption.spec_from_brief(brief)
+    if use_model:
+        return post_caption.build_caption(brief, candidate, spec=spec), spec
+    hook = post_caption._fallback_hook(clip.transcript_text or "")
+    draft = post_caption.assemble(hook, spec)
+    draft.model_wrote_hook = bool(hook)
+    if hook:
+        # `assemble` knows nothing about where its hook came from, and this one
+        # came from the transcript, not a model. Said plainly rather than left
+        # to the default, so the panel never implies a model wrote it.
+        draft.model_wrote_hook = False
+    return draft, spec
+
+
+@router.post(
+    "/ui/campaigns/{campaign_id}/clips/{clip_id}/caption", include_in_schema=False
+)
+def clip_caption_rewrite(campaign_id: str, clip_id: str) -> HTMLResponse:
+    """Regenerate the caption's opening line with the provider chain.
+
+    POST because it spends a provider call. It writes nothing to disk: the
+    caption is something you copy, and persisting a draft would mean a stale
+    one could be shown beside a clip that has since been re-edited -- the same
+    stale-verdict problem the compliance panel is built to avoid.
+    """
+    return _render_clip_page(campaign_id, clip_id, fragment=0, use_model=True)
+
+
 @router.get(
     "/ui/campaigns/{campaign_id}/clips/{clip_id}",
     response_class=HTMLResponse,
     include_in_schema=False,
 )
 def clip_page(campaign_id: str, clip_id: str, fragment: int = 0) -> HTMLResponse:
+    return _render_clip_page(campaign_id, clip_id, fragment=fragment, use_model=False)
+
+
+def _render_clip_page(
+    campaign_id: str, clip_id: str, fragment: int = 0, use_model: bool = False
+) -> HTMLResponse:
     try:
         campaign_dir = resolve_campaign(campaign_id)
     except llm_client.InvalidRequest as exc:
@@ -2734,6 +2888,12 @@ def clip_page(campaign_id: str, clip_id: str, fragment: int = 0) -> HTMLResponse
             ("Why this moment", "; ".join(clip.reasons) or "-"),
             ("Adjustments", "; ".join(clip.adjustments) or "-"),
         ]
+    )
+
+    caption_draft, caption_spec = _clip_caption(campaign_dir, clip, use_model=use_model)
+    caption_panel = (
+        _caption_panel_html(campaign_id, clip_id, caption_draft, caption_spec)
+        if caption_draft is not None else ""
     )
 
     quality = ""
@@ -2806,6 +2966,7 @@ def clip_page(campaign_id: str, clip_id: str, fragment: int = 0) -> HTMLResponse
         f"{render_clip_compliance(clip)}</section>"
         f'<section class="card preview" id="preview" data-clip-id="{esc(clip_id)}">'
         f"<h2>Preview</h2>{preview}</section>"
+        f"{caption_panel}"
     )
 
     state_panel = (

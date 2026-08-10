@@ -13,6 +13,7 @@ from typing import Optional, Sequence
 
 from .clip_state import EditRecord
 from .compliance import ComplianceReport, Status
+from . import post_caption
 from .models import Brief, Candidate
 from .quality import QualityReport
 from .render import RenderResult
@@ -20,24 +21,25 @@ from .requirements_config import GlobalRequirement, manual_checklist
 
 
 def _caption_block(brief: Brief, candidate: Candidate) -> list[str]:
-    """The text to paste into the platform's caption field when posting."""
-    parts: list[str] = []
-    req = brief.required
+    """The text to paste into the platform's caption field when posting.
 
-    hook = (candidate.transcript_text or "").strip()
-    if hook:
-        first = hook.split(".")[0].strip()
-        if 10 <= len(first) <= 110:
-            parts.append(first)
+    Delegates to `post_caption.assemble`, which is the same code path the
+    dashboard's caption panel uses. It used to build the block inline -- first
+    transcript sentence, CTA, tags -- and that meant the README and the UI
+    could disagree about what you were supposed to paste, with only the UI
+    checking that the required tags survived.
 
-    if brief.creative.cta:
-        parts.append(brief.creative.cta)
-
-    tags = " ".join(req.hashtags + req.mentions)
-    if tags:
-        parts.append(tags)
-
-    return parts
+    Deliberately calls `assemble` (offline, deterministic) rather than
+    `build_caption` (which calls a provider): writing a README is part of the
+    render pipeline, and a render must not start depending on a network round
+    trip. The LLM-written hook is offered in the dashboard, where the user is
+    already waiting on a request.
+    """
+    spec = post_caption.spec_from_brief(brief)
+    draft = post_caption.assemble(
+        post_caption._fallback_hook(candidate.transcript_text or ""), spec
+    )
+    return list(post_caption.caption_lines(draft))
 
 
 def write_clip_readme(
@@ -163,8 +165,10 @@ def write_clip_readme(
         lines.append("```")
         lines.append("")
         lines.append(
-            "Suggested only -- rewrite the hook in your own voice. The hashtags "
-            "and mentions are the part that is REQUIRED and must appear verbatim."
+            "Suggested only -- rewrite the hook in your own voice. The hashtags, "
+            "mentions and any disclosure are the part that is REQUIRED and must "
+            "appear verbatim; the dashboard re-checks them against whatever you "
+            "actually paste."
         )
     else:
         lines.append("_No hashtags or CTA specified in the brief._")

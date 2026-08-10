@@ -650,6 +650,13 @@ def parse_brief(campaign_dir: Path) -> tuple[Optional[Brief], IssueList]:
             line.strip(" -*") for line in other_raw.splitlines() if line.strip(" -*")
         ]
 
+    # Lives in the post caption, so `compliance.py` can never see it -- it is
+    # enforced by `post_caption.verify_caption` instead. An absent value means
+    # the brief named none, which is NOT the same as "none is needed".
+    disclosure = field_of(required_sec, "disclosure") or field_of(required_sec, "ftc")
+    if disclosure and _is_explicit_none(disclosure):
+        disclosure = None
+
     required = RequiredElements(
         aspect_ratio=aspect,
         duration=duration,
@@ -658,6 +665,7 @@ def parse_brief(campaign_dir: Path) -> tuple[Optional[Brief], IssueList]:
         on_screen_text=on_screen_text,
         hashtags=hashtags,
         mentions=mentions,
+        disclosure=disclosure,
         other=other_required,
     )
 
@@ -666,6 +674,9 @@ def parse_brief(campaign_dir: Path) -> tuple[Optional[Brief], IssueList]:
         tone=field_of(creative_sec, "tone"),
         moment_type=field_of(creative_sec, "moment") or field_of(creative_sec, "clip"),
         cta=field_of(creative_sec, "cta"),
+        caption_guidelines=(
+            field_of(creative_sec, "caption") or field_of(creative_sec, "description")
+        ),
     )
 
     # ---- Style reference -------------------------------------------------

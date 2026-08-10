@@ -12,7 +12,8 @@
 ## REQUIRED elements (non-negotiable - breaking these = rejection)
 - **Required audio:** none specified - use source audio
 - **Required on-screen text/captions:** SMOKE TEST
-- **Required hashtags/tags:** #smoketest #ad
+- **Required hashtags/tags:**
+- **Required disclosure (FTC/sponsorship):** (exact wording if the brief specifies one, e.g. `#ad` — leave blank if it does not) #smoketest #ad
 - **Required format/aspect ratio:** 9:16
 - **Min/max duration:** 15-30s
 - **Other hard requirements from the brief:** Must show the pattern clearly
@@ -20,7 +21,8 @@
 ## Creative / optional guidance (flexible - use judgment)
 - **Tone/vibe:** hype
 - **What kind of moment to clip:** punchy one-liners
-- **CTA to include (if any):** link in bio
+- **CTA to include (if any):**
+- **Caption/description guidelines:** (how the brief wants the post text written — length, style, what to mention) link in bio
 
 ---
 

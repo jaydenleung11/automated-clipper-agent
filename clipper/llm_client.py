@@ -3154,7 +3154,8 @@ def run_chat_turn(
 EXTRACTION_KEYS = (
     "campaign_name", "source_platform", "target_platforms", "payout",
     "duration", "aspect_ratio", "required_audio", "on_screen_text",
-    "hashtags", "other_required", "tone", "moment_type", "cta",
+    "hashtags", "disclosure", "other_required", "tone", "moment_type", "cta",
+    "caption_guidelines",
     "reference_posts", "why_it_worked", "editing_patterns", "candidate_count",
 )
 _FORBIDDEN_EXTRACTION_KEYS = frozenset({"source_files", "campaign_id"})
@@ -3169,10 +3170,12 @@ Rules, all absolute:
 3. duration: use the text's own duration language if stated (e.g. "15-60 seconds", "under 60s", "at least 15s"). Do not convert units or invent a number that was not written.
 4. other_required is a JSON array of separate, verbatim requirement lines, one requirement per entry, in the order they appear in the source (this covers logo/on-camera rules, disallowed content, and anything else that does not fit the other fields). Do not merge multiple requirements into one entry, and do not split one requirement across several.
 5. hashtags: only tags/mentions the text says are REQUIRED on the post, space separated, exactly as written including the # or @. FTC disclosure sometimes needs to appear as a hashtag AND separately as on-screen text -- if the source text says both, populate both fields, do not pick one.
+5a. disclosure: the exact FTC/sponsorship wording the text REQUIRES on the post (e.g. "#ad", "Paid partnership with X"), verbatim. Leave it empty if the text does not state one. NEVER supply a disclosure the text does not contain -- whether one is legally needed is not yours to decide, and a downstream check flags a paying campaign that names none.
+5b. caption_guidelines: what the text says about how to write the post's caption/description -- length, style, what to mention. Flexible guidance, not a hard requirement.
 6. Never propose a file path, a folder name, or a URL for anything. You have no access to this machine's files.
 
 Respond with ONLY a JSON object, no prose before or after, with exactly these keys and no others, every value a string except other_required which is an array of strings:
-{"campaign_name": "", "source_platform": "", "target_platforms": "", "payout": "", "duration": "", "aspect_ratio": "", "required_audio": "", "on_screen_text": "", "hashtags": "", "other_required": [], "tone": "", "moment_type": "", "cta": "", "reference_posts": "", "why_it_worked": "", "editing_patterns": "", "candidate_count": ""}"""
+{"campaign_name": "", "source_platform": "", "target_platforms": "", "payout": "", "duration": "", "aspect_ratio": "", "required_audio": "", "on_screen_text": "", "hashtags": "", "disclosure": "", "other_required": [], "tone": "", "moment_type": "", "cta": "", "caption_guidelines": "", "reference_posts": "", "why_it_worked": "", "editing_patterns": "", "candidate_count": ""}"""
 
 
 @dataclass

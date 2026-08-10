@@ -73,6 +73,16 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
   docstring is the authoritative statement of what may and may not be fetched.
   `classify_url` is pure and offline, so it is cheap to call on every redirect
   hop as well as on user input
+- `clipper/post_caption.py` — the caption you paste when you post. This is
+  where the REQUIRED elements that are NOT in the video file live (hashtags,
+  mentions, FTC disclosure), which is why `compliance.py` can only mark them
+  MANUAL. Same split as everywhere else: **the model writes the prose, Python
+  guarantees the required tokens** and re-checks them. `verify_caption` is
+  pure and works on text this tool did not write, because the user rewriting
+  the hook is expected. **A disclosure is never invented** — one the brief
+  names is enforced verbatim; a paying campaign that names none is FLAGGED,
+  with no guess about what it should say, because whether a post needs one is
+  a legal question this tool has no facts to answer
 - `clipper/transcript_terms.py` — warns when ASR appears to have MISHEARD a
   REQUIRED term (brand names above all). Advisory; `TermCheck` has no blocking
   flag. Compares required on-screen text and mentions only — see the module
@@ -543,6 +553,16 @@ model as a tool message, so it can self-correct inside the same turn. Don't
   On placement failure, intake removes the new campaign folder **only if it is
   empty**, so the id is free to retry — and if something did land, it keeps the
   folder and names the contents rather than recycling footage silently.
+
+- **The post caption never invents an FTC disclosure, and never omits one the
+  brief names.** `post_caption` enforces a specified disclosure verbatim and
+  flags a paying campaign that specifies none — it does not guess wording.
+  Getting this wrong is legal exposure for the user, not a rejected
+  submission, so "flag, don't decide" is stricter here than anywhere else.
+  Required hashtags/mentions are guaranteed by Python, not by the model
+  complying: a model that forgets `#ad` produces a caption where Python
+  appended it and said so, and one that invents `#fyp` has it removed. The
+  brief is the authority on which tags a post carries.
 
 - **Always re-render from original source footage, never from the last render.**
   Settings accumulate in `clip_state.py`; the clip is rebuilt from source every edit

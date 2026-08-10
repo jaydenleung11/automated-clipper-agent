@@ -13,6 +13,7 @@
 - **Required audio:** (exact track/file, or "none specified — use source audio")
 - **Required on-screen text/captions:** (exact wording if specified)
 - **Required hashtags/tags:**
+- **Required disclosure (FTC/sponsorship):** (exact wording if the brief specifies one, e.g. `#ad` — leave blank if it does not)
 - **Required format/aspect ratio:** (e.g. 9:16, 1:1)
 - **Min/max duration:**
 - **Other hard requirements from the brief:** (anything marked REQUIRED in the campaign doc — paste verbatim)
@@ -21,6 +22,7 @@
 - **Tone/vibe:** (e.g. funny, hype, emotional, controversial-but-safe)
 - **What kind of moment to clip:** (e.g. "punchy one-liners," "reaction moments," "story payoffs")
 - **CTA to include (if any):**
+- **Caption/description guidelines:** (how the brief wants the post text written — length, style, what to mention)
 
 ---
 

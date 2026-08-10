@@ -1785,17 +1785,20 @@ if client is not None:
         expect(not re.findall(r"<form[^>]*\smethod=\"(?!post|get)", html_text,
                               flags=re.I),
                f"{name}: no form uses an exotic method")
-    # The chat panel's "+ -> Add files" form is now on every workspace too, so
-    # there are TWO forms here, not one: the add-files form (chat-col, so it
-    # comes first in document order) and the local review-note form
-    # (context-col). Both still post back to this tool only.
+    # An EXACT list, not a "starts with /ui/" scan, on purpose: this is the
+    # page a new outbound affordance would most plausibly be added to, and the
+    # test should force a human to look at any new form here rather than wave
+    # through anything local-looking. Three now: the chat panel's
+    # "+ -> Add files" (chat-col, so first in document order), the caption
+    # panel's rewrite-the-hook button, and the local review-note form.
     marks_actions = re.findall(r'<form[^>]*\saction="([^"]*)"', clip_html)
     expect(marks_actions == [
                f"/ui/campaigns/{CAMPAIGN_ID}/sources",
+               f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/caption",
                f"/ui/campaigns/{CAMPAIGN_ID}/clips/candidate_01/mark",
            ],
-           f"clip workspace: the add-files form and the local review-note form "
-           f"are the only forms, both still pointed at this tool ({marks_actions})")
+           f"clip workspace: add-files, caption-rewrite and review-note are the "
+           f"only forms, all still pointed at this tool ({marks_actions})")
 
     # ---- the rail -----------------------------------------------------------
     for name, html_text in (("campaign workspace", campaign_html),

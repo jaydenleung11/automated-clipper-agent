@@ -910,9 +910,44 @@ function initShell(root) {
   });
 }
 
+
+// Copy the post caption to the clipboard. Local-only by construction: the
+// clipboard is the user's own machine, and this is the one thing the caption
+// panel exists to make easy. Nothing is transmitted -- the whole point of the
+// caption is that the USER pastes it into the platform, by hand, after
+// reading it. Delegated so it survives the workspace fragment swap.
+function initCaptionCopy() {
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest("[data-copy-target]");
+    if (!button) return;
+    const source = document.getElementById(button.getAttribute("data-copy-target"));
+    if (!source) return;
+    const restore = button.textContent;
+    const done = function (message) {
+      button.textContent = message;
+      window.setTimeout(function () { button.textContent = restore; }, 1600);
+    };
+    // select() + the clipboard API, not one or the other. If the API is
+    // unavailable (older browser, insecure context) the text is at least
+    // selected and Ctrl+C works -- a copy button that silently does nothing
+    // is worse than no button.
+    source.removeAttribute("disabled");
+    source.select();
+    source.setSelectionRange(0, source.value.length);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(source.value)
+        .then(function () { done("Copied"); })
+        .catch(function () { done("Press Ctrl+C"); });
+    } else {
+      done("Press Ctrl+C");
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initChat);
   document.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initShell);
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initAddMenu);
+  initCaptionCopy();
 });
