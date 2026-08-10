@@ -170,7 +170,7 @@ class FakeSession:
         self.compliance_raises = compliance_raises
         self.calls = []
 
-    # -- the seven model-facing tools -----------------------------------
+    # -- the nine model-facing tools ------------------------------------
 
     def _mutate(self, tool, **kwargs):
         self.calls.append((tool, kwargs))
@@ -198,6 +198,12 @@ class FakeSession:
 
     def adjust_pacing(self, **kwargs):
         return self._mutate("adjust_pacing", **kwargs)
+
+    def place_image_overlay(self, **kwargs):
+        return self._mutate("place_image_overlay", **kwargs)
+
+    def remove_image_overlay(self, **kwargs):
+        return self._mutate("remove_image_overlay", **kwargs)
 
     def list_alternate_moments(self, **kwargs):
         self.calls.append(("list_alternate_moments", kwargs))
@@ -415,7 +421,8 @@ want_names = {s["name"] for s in TOOL_SCHEMAS}
 got_names = {t["function"]["name"] for t in OPENAI_TOOLS}
 expect(got_names == want_names, f"translated set matches TOOL_SCHEMAS name-for-name: {sorted(got_names)}")
 expect(len(OPENAI_TOOLS) == len(TOOL_SCHEMAS), "no tools invented or dropped in translation")
-expect(len(want_names) == 7, f"seven model-facing tools (got {len(want_names)})")
+# An exact count so a new model-facing capability forces a human to look at it.
+expect(len(want_names) == 9, f"nine model-facing tools (got {len(want_names)})")
 expect("open_campaign" not in got_names, "open_campaign is not exposed to the model")
 
 for tool in OPENAI_TOOLS:
@@ -587,8 +594,11 @@ expect(
 expect(
     MUTATING_TOOLS == {
         "recut", "update_captions", "update_audio", "adjust_pacing", "set_framing",
+        "place_image_overlay", "remove_image_overlay",
     },
-    "the mutating set is exactly the five clip-changing tools",
+    "the mutating set is exactly the seven clip-changing tools -- every one of "
+    "them is followed by the Python compliance check, so a tool missing from "
+    "here is an edit nobody verified",
 )
 expect(
     MUTATING_TOOLS < want_names,

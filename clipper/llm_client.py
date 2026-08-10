@@ -499,7 +499,8 @@ _HISTORY_FORMAT_VERSION = 1
 # Tools that change a clip on disk. Each one is followed by a Python compliance
 # check, no exceptions.
 MUTATING_TOOLS = frozenset(
-    {"recut", "update_captions", "update_audio", "adjust_pacing", "set_framing"}
+    {"recut", "update_captions", "update_audio", "adjust_pacing", "set_framing",
+     "place_image_overlay", "remove_image_overlay"}
 )
 
 COMPLIANCE_TOOL = "check_requirement_compliance"
@@ -935,6 +936,26 @@ def _schema_description(name: str) -> str:
 # --------------------------------------------------------------------------
 
 
+
+def _campaign_images_line(session) -> str:
+    """One line naming the images available to overlay, or saying there are none."""
+    try:
+        names = sorted(
+            p.relative_to(session.campaign_dir).as_posix()
+            for base in (session.campaign_dir, session.campaign_dir / "assets")
+            if base.is_dir()
+            for p in base.iterdir()
+            if p.is_file() and p.suffix.lower() in (
+                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+        )
+    except OSError:
+        names = []
+    if not names:
+        return ("Images available to overlay: none in this campaign folder. If the "
+                "user wants a logo on the video, they must put the file there first.")
+    return "Images available to overlay: " + ", ".join(names)
+
+
 def build_system_prompt(session: CampaignSession) -> str:
     """Campaign facts plus the rules the model does not get to reinterpret."""
     req = session.brief.required
@@ -946,6 +967,9 @@ def build_system_prompt(session: CampaignSession) -> str:
         "",
         f"Campaign: {session.brief.campaign_name}",
         f"Clips available: {', '.join(sorted(session.candidates))}",
+        # Named up front so the model can call place_image_overlay with a real
+        # filename instead of guessing one and burning a turn on the error.
+        _campaign_images_line(session),
         "",
         "REQUIRED brief elements (these are the campaign's hard rules):",
         f"- Aspect ratio: {req.aspect_ratio}",
@@ -1607,6 +1631,8 @@ def build_dispatch(session: CampaignSession) -> dict[str, Callable[..., ToolResu
         "update_audio": session.update_audio,
         "set_framing": session.set_framing,
         "adjust_pacing": session.adjust_pacing,
+        "place_image_overlay": session.place_image_overlay,
+        "remove_image_overlay": session.remove_image_overlay,
         COMPLIANCE_TOOL: session.check_requirement_compliance,
     }
 

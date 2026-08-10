@@ -38,10 +38,10 @@ from .clip_readme import write_clip_readme
 from .clip_state import AUDIO_BRIEF, AUDIO_SOURCE, ClipEdit, ClipStateStore, ImageOverlay
 from .compliance import ComplianceReport, check_compliance
 from .errors import BriefError, ClipperError, MediaError
-from .media import MediaInfo, probe, require_ffmpeg
+from .media import MediaInfo, probe, require_ffmpeg, run
 from .models import Brief, Candidate, SignalSet, TranscriptSegment
 from .quality import QualityReport, inspect_clip
-from .render import RenderResult, render_clip
+from .render import RenderResult, render_clip, target_dimensions
 from .report import read_candidates_json
 from .requirements_config import load_global_requirements
 from .signals_cache import load_signals
@@ -83,14 +83,6 @@ NOT_BUILT = {
     "speeding up or slowing down playback": (
         "not built, and deliberately so: it would pitch-shift the audio, which "
         "a brief may REQUIRE untouched."
-    ),
-    "overlaying a logo or image": (
-        "you cannot do this, but the tool can: there is an OVERLAY EDITOR on "
-        "the clip page where the user drags a logo into place and resizes it. "
-        "Chat has no tool for it because describing coordinates is a worse "
-        "interface than dragging. Point the user at the overlay editor on the "
-        "clip page rather than telling them it is impossible. The image has to "
-        "be in the campaign folder first -- this tool never fetches images."
     ),
     "zoom, pan, ken-burns or transitions": (
         "not built. set_framing chooses crop vs fit for the whole clip; there "
@@ -143,6 +135,137 @@ _FRAMING_ALIASES = {
     "full_frame": "pad",
     "no_crop": "pad",
 }
+
+
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+
+# Safe inset from the frame edge. Platform UI (the caption stack, the follow
+# button, the progress bar) eats the outermost few percent, so a logo pinned
+# flush to the edge is a logo half-covered by TikTok's own chrome.
+_OVERLAY_MARGIN = 0.04
+
+# Named positions -> (horizontal, vertical). The spellings are what a person
+# actually types; the model is given the canonical list in the schema, but a
+# user talking to it says "top left corner", so the normaliser below collapses
+# separators and this table carries the aliases.
+_POSITIONS = {
+    "top_left": ("left", "top"),
+    "top_center": ("center", "top"),
+    "top_right": ("right", "top"),
+    "center_left": ("left", "center"),
+    "center": ("center", "center"),
+    "center_right": ("right", "center"),
+    "bottom_left": ("left", "bottom"),
+    "bottom_center": ("center", "bottom"),
+    "bottom_right": ("right", "bottom"),
+}
+_POSITION_ALIASES = {
+    "left_top": "top_left", "right_top": "top_right",
+    "left_bottom": "bottom_left", "right_bottom": "bottom_right",
+    "top": "top_center", "bottom": "bottom_center",
+    "left": "center_left", "right": "center_right",
+    "middle": "center", "centre": "center", "top_centre": "top_center",
+    "bottom_centre": "bottom_center", "centre_left": "center_left",
+    "centre_right": "center_right", "top_left_corner": "top_left",
+    "top_right_corner": "top_right", "bottom_left_corner": "bottom_left",
+    "bottom_right_corner": "bottom_right",
+}
+_POSITION_LABELS = {k: k.replace("_", " ") for k in _POSITIONS}
+
+# Overlay widths as a fraction of frame width. A "large" logo is deliberately
+# well under half the frame: this is a watermark, not a second video.
+_OVERLAY_SIZES = {"small": 0.14, "medium": 0.24, "large": 0.38}
+_DEFAULT_OVERLAY_WIDTH = _OVERLAY_SIZES["medium"]
+
+
+def _position_key(position: Any) -> str:
+    key = re.sub(r"[^a-z]+", "_", str(position or "").strip().lower()).strip("_")
+    return _POSITION_ALIASES.get(key, key)
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"{value!r} is not a number of seconds.") from None
+
+
+def _overlay_size(size: Any, current: Optional[float]) -> float:
+    """Accept 'small'/'medium'/'large', a percentage, or a fraction.
+
+    Models emit all three for "make it bigger" -- `0.3`, `30`, and `"large"`
+    are all plausible outputs, and rejecting two of them to be strict would
+    burn a turn for nothing. A number above 1 is read as a percentage, since
+    nobody means a logo 30x the frame width.
+    """
+    if size is None or size == "":
+        return current if current is not None else _DEFAULT_OVERLAY_WIDTH
+    if isinstance(size, str):
+        key = re.sub(r"[^a-z]+", "", size.strip().lower())
+        if key in _OVERLAY_SIZES:
+            return _OVERLAY_SIZES[key]
+        if key in ("big", "larger", "bigger"):
+            return _OVERLAY_SIZES["large"]
+        if key in ("tiny", "smaller"):
+            return _OVERLAY_SIZES["small"]
+        try:
+            size = float(size.strip().rstrip("%"))
+        except ValueError:
+            raise ToolError(
+                f"Unknown size {size!r}. Use 'small', 'medium', 'large', or a "
+                f"width as a percentage of the frame (e.g. 25)."
+            ) from None
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        raise ToolError(
+            f"Unknown size {size!r}. Use 'small', 'medium', 'large', or a "
+            f"width as a percentage of the frame (e.g. 25)."
+        ) from None
+    if value > 1:
+        value = value / 100.0
+    return max(0.02, min(1.0, value))
+
+
+def _overlay_opacity(opacity: Any, current: float) -> float:
+    if opacity is None or opacity == "":
+        return current
+    try:
+        value = float(opacity)
+    except (TypeError, ValueError):
+        raise ToolError(f"Opacity {opacity!r} is not a number between 0 and 1.")
+    if value > 1:
+        value = value / 100.0
+    return max(0.0, min(1.0, value))
+
+
+def _image_aspect(path: Path) -> float:
+    """width/height of an image, via ffprobe. 0.0 when it cannot be read.
+
+    ffprobe rather than Pillow: this project already shells out to the ffmpeg
+    tools and `requirements.txt` is a curated list -- an image library does not
+    earn a place in it for one division.
+    """
+    _, ffprobe = require_ffmpeg()
+    try:
+        out = run([
+            ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path),
+        ]).stdout.strip()
+        width, height = (int(v) for v in out.split(",")[:2])
+        return width / height if height else 0.0
+    except (OSError, ValueError, MediaError):
+        # An unreadable or non-image file must not kill the turn -- the caller
+        # falls back to a square assumption and the overlay still lands.
+        #
+        # Narrow ON PURPOSE. This was `except Exception`, and it swallowed a
+        # NameError (`run` was not imported here) into a silent 0.0, which
+        # turned every "bottom right" into a mid-frame placement that looked
+        # deliberate. A blanket except around a lookup is a bug detector
+        # switched off.
+        return 0.0
 
 
 class ToolError(ClipperError):
@@ -958,7 +1081,7 @@ class CampaignSession:
                 "  -> If the text is being CUT OFF at the left/right edges, no "
                 "caption setting fixes that -- the source is wider than the "
                 "frame, so use set_framing (mode='fit').\n"
-                "  -> Adding a logo or image is not built; say so rather than "
+                "  -> Adding a LOGO or IMAGE is place_image_overlay; "
                 "burning text in its place."
             )
 
@@ -1063,6 +1186,173 @@ class CampaignSession:
             f"({'whole frame kept, letterboxed' if chosen == 'pad' else 'fills the frame, side edges lost'})."
         )
         return self.apply(edit, "set_framing", summary, warnings)
+
+    @_tool
+    def place_image_overlay(
+        self,
+        clip_id: str,
+        image: str,
+        position: Any = None,
+        size: Any = None,
+        opacity: Any = None,
+        start_s: Any = None,
+        end_s: Any = None,
+    ) -> ToolResult:
+        """Put an image (a logo, a badge) on the clip, or move/resize one.
+
+        Takes a NAMED POSITION, not coordinates. A model asked to turn "put the
+        logo in the top left" into 0.04/0.04 is guessing at a number it has no
+        way to check, and the dashboard's drag editor is strictly better at
+        that job -- so this tool speaks corners and the fractions are computed
+        here, from the real image's aspect ratio and the brief's real frame
+        size.
+
+        Calling it again for the SAME image updates that overlay rather than
+        stacking a second copy: "make the logo bigger" and "move it to the
+        other corner" are both this tool, and omitted arguments keep whatever
+        the overlay already had.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        name = (image or "").strip()
+        if not name:
+            raise ToolError(
+                "Which image? Give the filename of an image already in the "
+                f"campaign folder. {self._image_choices()}"
+            )
+        path = self._overlay_path(name)
+
+        existing = next((o for o in edit.overlays if o.image == name), None)
+        width = _overlay_size(size, existing.width if existing else None)
+        alpha = _overlay_opacity(opacity, existing.opacity if existing else 1.0)
+
+        if position is None and existing is not None:
+            x, y = existing.x, existing.y
+        else:
+            x, y = self._overlay_anchor(position, path, width)
+
+        start = existing.start_s if (start_s is None and existing) else _opt_float(start_s)
+        end = existing.end_s if (end_s is None and existing) else _opt_float(end_s)
+        if start is not None and end is not None and end <= start:
+            raise ToolError(
+                f"The overlay's end ({end}s) is not after its start ({start}s). "
+                f"Times are seconds from the start of the clip, which runs "
+                f"0 to {edit.duration:.1f}s."
+            )
+
+        overlay = ImageOverlay(
+            image=name, x=x, y=y, width=width, opacity=alpha,
+            start_s=start, end_s=end,
+        ).normalised()
+
+        overlays = [o for o in edit.overlays if o.image != name] + [overlay]
+        verb = "Moved/resized" if existing else "Placed"
+        where = _POSITION_LABELS.get(_position_key(position), "") if position else ""
+        summary = (
+            f"{verb} {name} on {clip_id}"
+            + (f" ({where})" if where else "")
+            + f" at {overlay.width:.0%} of frame width"
+            + (f", {overlay.start_s:g}-{overlay.end_s:g}s"
+               if overlay.start_s is not None and overlay.end_s is not None else "")
+            + "."
+        )
+        warnings.append(
+            "The tool knows what it drew, not that it is the right mark or "
+            "that it is legible at phone size. Check the preview."
+        )
+        edit.overlays = overlays
+        return self.apply(edit, "place_image_overlay", summary, warnings)
+
+    @_tool
+    def remove_image_overlay(self, clip_id: str, image: Any = None) -> ToolResult:
+        """Take an image overlay off the clip. Omit `image` to remove them all."""
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+
+        if not edit.overlays:
+            raise ToolError(
+                f"{clip_id} has no image overlays to remove. Use "
+                f"place_image_overlay to add one."
+            )
+
+        name = (image or "").strip() if isinstance(image, str) else ""
+        if not name:
+            removed = [o.image for o in edit.overlays]
+            edit.overlays = []
+        else:
+            if not any(o.image == name for o in edit.overlays):
+                present = ", ".join(sorted({o.image for o in edit.overlays}))
+                raise ToolError(
+                    f"{clip_id} has no overlay using {name!r}. It currently "
+                    f"has: {present}."
+                )
+            removed = [name]
+            edit.overlays = [o for o in edit.overlays if o.image != name]
+
+        summary = f"Removed {', '.join(removed)} from {clip_id}."
+        return self.apply(edit, "remove_image_overlay", summary, [])
+
+    def _image_choices(self) -> str:
+        """Name the images that ARE available. A bare 'no such file' leaves a
+        weak model guessing a second filename; naming them gets a correct
+        retry in the same turn."""
+        names = sorted(
+            p.relative_to(self.campaign_dir).as_posix()
+            for base in (self.campaign_dir, self.campaign_dir / "assets")
+            if base.is_dir()
+            for p in base.iterdir()
+            if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES
+        )
+        if not names:
+            return (
+                "There are no images in this campaign folder yet -- the user "
+                "has to put one there; this tool never fetches images."
+            )
+        return f"Images in this campaign folder: {', '.join(names)}."
+
+    def _overlay_path(self, name: str) -> Path:
+        root = self.campaign_dir.resolve()
+        path = (root / name).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise ToolError(
+                f"{name!r} is outside the campaign folder. {self._image_choices()}"
+            ) from None
+        if not path.is_file():
+            raise ToolError(f"No image named {name!r}. {self._image_choices()}")
+        return path
+
+    def _overlay_anchor(
+        self, position: Any, path: Path, width: float
+    ) -> tuple[float, float]:
+        """Turn a named corner into x/y fractions.
+
+        The image's real aspect ratio and the brief's real output size are both
+        read here, because a 'bottom' anchor needs the overlay's HEIGHT to sit
+        at the bottom rather than hang off the frame -- and height is derived
+        from the image, not stored.
+        """
+        key = _position_key(position)
+        if key not in _POSITIONS:
+            raise ToolError(
+                f"Unknown position {position!r}. Use one of: "
+                f"{', '.join(sorted(_POSITIONS))}."
+            )
+        h_align, v_align = _POSITIONS[key]
+
+        out_w, out_h = target_dimensions(self.brief.required.aspect_ratio)
+        ratio = _image_aspect(path)
+        height = (width * out_w / ratio) / out_h if ratio else width
+
+        margin = _OVERLAY_MARGIN
+        x = {"left": margin, "center": (1 - width) / 2,
+             "right": 1 - margin - width}[h_align]
+        y = {"top": margin, "center": (1 - height) / 2,
+             "bottom": 1 - margin - height}[v_align]
+        return max(0.0, min(1.0, x)), max(0.0, min(1.0, y))
 
     @_tool
     def set_overlays(self, clip_id: str, overlays: list) -> ToolResult:
@@ -1408,7 +1698,7 @@ TOOL_SCHEMAS: list[dict] = [
             "words', 'it says the brand name wrong', 'the subtitles sit behind "
             "the TikTok buttons', 'no captions', 'add a headline'. Pass at "
             "least one of text/style/timing/enabled. NOT for: an IMAGE or logo "
-            "overlay (not built), or text being cut off at the frame edges "
+            "overlay (that is place_image_overlay), or text being cut off at the frame edges "
             "because the source is landscape (that is set_framing)."
         ),
         "input_schema": {
@@ -1454,6 +1744,91 @@ TOOL_SCHEMAS: list[dict] = [
                 "source_track": {"type": "string", "description": "'brief', 'source', or a filename."},
             },
             "required": ["clip_id", "source_track"],
+        },
+    },
+    {
+        "name": "place_image_overlay",
+        "description": (
+            "Put an IMAGE on the video -- a logo, a brand mark, a badge, a "
+            "watermark -- or move/resize one already there. Use for 'add the "
+            "logo', 'put the brand mark in the corner', 'the logo needs to be "
+            "bigger', 'move the watermark to the other side', 'the brief says "
+            "the logo must be on screen'. Calling it again for the SAME image "
+            "updates that overlay instead of adding a second copy, and any "
+            "argument you leave out keeps its current value. The image must "
+            "already be in the campaign folder -- this tool never fetches "
+            "images, and the error will list what is actually there. NOT for: "
+            "burned TEXT or subtitles (update_captions), a logo in the FOOTAGE "
+            "being cut off at the frame edge (set_framing, mode='fit'), or "
+            "changing the frame size (not available -- it is a REQUIRED brief "
+            "element)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string", "description": "e.g. 'candidate_01'"},
+                "image": {
+                    "type": "string",
+                    "description": (
+                        "Filename of an image in the campaign folder, e.g. "
+                        "'logo.png'. Ask the user if you do not know it."
+                    ),
+                },
+                "position": {
+                    "type": "string",
+                    "enum": sorted(_POSITIONS),
+                    "description": (
+                        "Where in the frame. Omit to keep an existing "
+                        "overlay's position; defaults to top_left for a new one."
+                    ),
+                },
+                "size": {
+                    "description": (
+                        "'small', 'medium' or 'large', or a width as a "
+                        "percentage of the frame (e.g. 25). Omit to keep."
+                    ),
+                    "type": ["string", "number"],
+                },
+                "opacity": {
+                    "type": "number",
+                    "description": "0 to 1. Omit to keep (new overlays are fully opaque).",
+                },
+                "start_s": {
+                    "type": "number",
+                    "description": (
+                        "Show it from this many seconds into the CLIP. Omit for "
+                        "the whole clip."
+                    ),
+                },
+                "end_s": {
+                    "type": "number",
+                    "description": "Hide it after this many seconds into the CLIP.",
+                },
+            },
+            "required": ["clip_id", "image"],
+        },
+    },
+    {
+        "name": "remove_image_overlay",
+        "description": (
+            "Take an image overlay off the clip. Use for 'remove the logo', "
+            "'take the watermark off', 'get rid of the badge'. Omit `image` to "
+            "remove every overlay on the clip. NOT for turning off burned "
+            "captions or subtitles -- that is update_captions(enabled=false)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "clip_id": {"type": "string", "description": "e.g. 'candidate_01'"},
+                "image": {
+                    "type": "string",
+                    "description": (
+                        "Filename of the overlay to remove. Omit to remove all "
+                        "of them."
+                    ),
+                },
+            },
+            "required": ["clip_id"],
         },
     },
     {

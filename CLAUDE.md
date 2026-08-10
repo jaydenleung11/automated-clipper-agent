@@ -56,7 +56,7 @@ yourself", not a failure.
 All Python lives in the `clipper/` package, not at top level. When project docs say
 `tools.py` / `compliance.py` they mean `clipper/tools.py` / `clipper/compliance.py`.
 
-- `clipper/tools.py` — the six chat-facing tool functions + `TOOL_SCHEMAS`
+- `clipper/tools.py` — the chat-facing tool functions + `TOOL_SCHEMAS`
 - `clipper/compliance.py` — deterministic brief-compliance checking (`check_compliance`)
 - `clipper/clip_state.py` — accumulated per-clip edit settings
 - `clipper/render.py`, `media.py`, `captions.py` — ffmpeg render stage
@@ -121,9 +121,10 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
 - `DESIGN-NOTES.md` — the dashboard's visual direction, tokens and the reasoning
   behind them. Read before restyling anything in `webui/`
 
-### The seven chat-facing tools (`clipper/tools.py`)
+### The nine chat-facing tools (`clipper/tools.py`)
 `open_campaign`, `recut`, `list_alternate_moments`, `update_captions`,
-`update_audio`, `set_framing`, `adjust_pacing`, plus
+`update_audio`, `set_framing`, `adjust_pacing`, `place_image_overlay`,
+`remove_image_overlay`, plus
 `check_requirement_compliance` — the compliance entrypoint the chat loop must
 call after every mutating edit. It wraps `clipper.compliance.check_compliance`;
 call the `tools.py` wrapper, not the lower-level function, so renderer claims
@@ -138,6 +139,21 @@ REQUIRES; it only decides what happens to the parts of a differently-shaped
 source that do not fit. Accepts `fit`/`letterbox`/`contain` for `pad` and
 `fill`/`zoom`/`cover` for `crop`, because users describe the symptom ("cut off
 at the sides"), never the mode name.
+
+
+`place_image_overlay` / `remove_image_overlay` take a NAMED POSITION
+(`top_left` … `bottom_right`), never coordinates. A model turning "top left"
+into `0.04/0.04` is guessing at a number it cannot check, and the dashboard's
+drag editor is strictly better at that job — so the tool speaks corners and
+the fractions are computed in Python from the image's real aspect ratio and
+the brief's real frame size. Calling it again for the SAME image UPDATES that
+overlay rather than stacking a copy, and omitted arguments keep their current
+values, so "make the logo bigger" and "move it to the other corner" are both
+this tool. **A `bottom` anchor needs `_image_aspect`** to derive the overlay's
+height, or it lands mid-frame looking deliberate — that failed silently once,
+because `run` was not imported and a blanket `except Exception` turned the
+`NameError` into a `0.0`. The except is narrow now, and a test pins both the
+probe and the anchor.
 
 ## Architecture (in build order)
 1. **Render stage** (`clipper/tools.py` etc.) — DONE. Plain Python/ffmpeg pipeline, no

@@ -257,6 +257,169 @@ if ff:
             print("SKIP pixel check: cv2 unavailable")
 
 
+# ==========================================================================
+print("\n=== chat tool: named positions, not coordinates ===")
+# ==========================================================================
+# A model turning "top left" into 0.04/0.04 is guessing at a number it cannot
+# check. The tool speaks corners; fractions are computed from the real image
+# aspect and the real frame size.
+
+from clipper.tools import (  # noqa: E402
+    _OVERLAY_SIZES, _POSITIONS, _overlay_opacity, _overlay_size, _position_key,
+)
+
+expect(set(_POSITIONS) == {
+    "top_left", "top_center", "top_right", "center_left", "center",
+    "center_right", "bottom_left", "bottom_center", "bottom_right"},
+    f"nine anchors are offered ({sorted(_POSITIONS)})")
+
+for spoken, canonical in [
+    ("top left", "top_left"), ("Top-Left", "top_left"), ("TOP_LEFT", "top_left"),
+    ("left top", "top_left"), ("bottom right corner", "bottom_right"),
+    ("centre", "center"), ("middle", "center"), ("top", "top_center"),
+    ("right", "center_right"),
+]:
+    expect(_position_key(spoken) == canonical,
+           f"{spoken!r} normalises to {canonical!r} (got {_position_key(spoken)!r})")
+
+# Size accepts every spelling a model plausibly emits for "make it bigger".
+expect(_overlay_size("large", None) == _OVERLAY_SIZES["large"], "'large' is a size")
+expect(_overlay_size("bigger", None) == _OVERLAY_SIZES["large"], "'bigger' is too")
+expect(_overlay_size(25, None) == 0.25, "25 is read as a percentage of frame width")
+expect(_overlay_size("25%", None) == 0.25, "so is '25%'")
+expect(_overlay_size(0.25, None) == 0.25, "and 0.25 is read as the fraction it is")
+expect(_overlay_size(None, 0.31) == 0.31, "omitting size KEEPS the current width")
+expect(_overlay_size(None, None) == _OVERLAY_SIZES["medium"],
+       "a brand-new overlay with no size gets medium")
+expect(_overlay_size(500, None) == 1.0, "an absurd size is clamped, not rejected")
+expect(_overlay_opacity(None, 0.4) == 0.4, "omitting opacity keeps the current value")
+expect(_overlay_opacity(80, 1.0) == 0.8, "80 is read as a percentage")
+
+try:
+    _overlay_size("chunky", None)
+    expect(False, "an unusable size is refused")
+except Exception as exc:  # noqa: BLE001
+    expect("small" in str(exc) and "percentage" in str(exc),
+           f"and the refusal NAMES the alternatives ({exc})")
+
+
+# ==========================================================================
+print("\n=== chat tool: errors name what is actually available ===")
+# ==========================================================================
+# A bare "no such file" leaves a weak model guessing a second filename. The
+# documented pattern here is that a good error earns a correct retry in the
+# same turn.
+
+from clipper.tools import CampaignSession  # noqa: E402
+
+
+class StubSession:
+    """Just enough of a session for the two path/name helpers.
+
+    A real CampaignSession needs a rendered campaign; these helpers only need
+    `campaign_dir`. Borrowing the REAL methods (rather than reimplementing
+    them) is the point -- a copy here would pass while the product changed.
+    """
+
+    _image_choices = CampaignSession._image_choices
+    _overlay_path = CampaignSession._overlay_path
+
+    def __init__(self, campaign_dir):
+        self.campaign_dir = campaign_dir
+
+
+fake = StubSession(campaign)
+choices = fake._image_choices()
+expect("logo.png" in choices, f"the real image is named ({choices})")
+
+empty_dir = tmp / "no-images"
+empty_dir.mkdir()
+empty = StubSession(empty_dir)._image_choices()
+expect("no images" in empty.lower() and "never fetches" in empty,
+       f"an empty folder says so AND restates the boundary ({empty})")
+
+for bad in ["../outside.png", "nope.png"]:
+    try:
+        fake._overlay_path(bad)
+        expect(False, f"{bad!r} is refused")
+    except Exception as exc:  # noqa: BLE001
+        expect("logo.png" in str(exc),
+               f"the refusal for {bad!r} names the images that DO exist ({exc})")
+
+
+# ==========================================================================
+print("\n=== a 'bottom' anchor needs the image's REAL aspect ratio ===")
+# ==========================================================================
+# `_image_aspect` failing silently is not a cosmetic problem: without it the
+# derived height is wrong, and every "bottom right" lands mid-frame looking
+# deliberate. It DID fail silently -- `run` was not imported into tools.py and
+# a blanket `except Exception` turned the NameError into 0.0. These assertions
+# are what would have caught that.
+
+from clipper.tools import _image_aspect  # noqa: E402
+
+if ff:
+    wide = tmp / "wide.png"      # 400x160 -> 2.5
+    tall = tmp / "tall.png"      # 100x400 -> 0.25
+    subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=white:size=400x160", "-frames:v", "1", str(wide)],
+                   check=True)
+    subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=white:size=100x400", "-frames:v", "1", str(tall)],
+                   check=True)
+    expect(abs(_image_aspect(wide) - 2.5) < 0.01,
+           f"a wide image probes as 2.5 (got {_image_aspect(wide)})")
+    expect(abs(_image_aspect(tall) - 0.25) < 0.01,
+           f"a tall image probes as 0.25 (got {_image_aspect(tall)})")
+    expect(_image_aspect(tmp / "does-not-exist.png") == 0.0,
+           "an unreadable file degrades to 0.0 rather than raising")
+
+    # And the anchor that depends on it. A 2.5 image at 38% width on a
+    # 1080x1920 frame is 0.0855 of the frame's height, so a bottom anchor sits
+    # at 1 - 0.04 - 0.0855 = 0.8745 -- NOT at 0.58, which is what the x
+    # formula alone would give.
+    class AnchorStub:
+        _overlay_anchor = CampaignSession._overlay_anchor
+
+        class brief:
+            class required:
+                from clipper.models import AspectRatio as _AR
+                aspect_ratio = _AR(9, 16)
+
+    x, y = AnchorStub()._overlay_anchor("bottom right", wide, 0.38)
+    expect(abs(x - 0.58) < 0.01, f"bottom-RIGHT puts x near the right edge ({x:.3f})")
+    expect(y > 0.80,
+           f"bottom-right actually sits at the BOTTOM, using the image's real "
+           f"height ({y:.3f}); 0.58 would mean the aspect probe silently failed")
+    xt, yt = AnchorStub()._overlay_anchor("bottom right", tall, 0.38)
+    expect(yt < y,
+           f"a TALLER image at the same width sits higher, because its derived "
+           f"height is greater ({yt:.3f} vs {y:.3f})")
+    xc, yc = AnchorStub()._overlay_anchor("top left", wide, 0.38)
+    expect(abs(xc - 0.04) < 0.001 and abs(yc - 0.04) < 0.001,
+           f"top-left is the safe margin, away from platform UI ({xc}, {yc})")
+
+
+# ==========================================================================
+print("\n=== NOT_BUILT no longer claims overlays are impossible ===")
+# ==========================================================================
+# The registry is a promise of ABSENCE. Now that a chat tool exists, an entry
+# saying otherwise would make the model decline something it can do -- the
+# exact failure the registry was built to prevent.
+
+from clipper.tools import NOT_BUILT, TOOL_SCHEMAS  # noqa: E402
+
+names = {s["name"] for s in TOOL_SCHEMAS}
+expect("place_image_overlay" in names and "remove_image_overlay" in names,
+       f"both overlay tools are declared to the model ({sorted(names)})")
+for ask, why in NOT_BUILT.items():
+    expect(not ("logo" in ask.lower() and "overlay" in ask.lower()),
+           f"no NOT_BUILT entry still claims logo overlay is missing ({ask!r})")
+expect(not any("overlay is not" in why or "overlay (not built)" in why
+               for why in NOT_BUILT.values()),
+       "and no other entry's prose says overlays are not built either")
+
+
 print("\n" + "=" * 60)
 if fails:
     print(f"{len(fails)} FAILED:")

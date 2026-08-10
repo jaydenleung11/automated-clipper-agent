@@ -220,8 +220,9 @@ print(f"  {names}")
 required_tools = {
     "recut", "list_alternate_moments", "update_captions", "update_audio",
     "set_framing", "adjust_pacing", "check_requirement_compliance",
+    "place_image_overlay", "remove_image_overlay",
 }
-expect(set(names) == required_tools, "all seven tools are declared")
+expect(set(names) == required_tools, "all nine tools are declared")
 expect(len(names) == len(set(names)), "no duplicate tool names")
 for schema in TOOL_SCHEMAS:
     expect(bool(schema.get("description")), f"{schema['name']} has a description")
