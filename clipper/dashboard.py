@@ -2667,6 +2667,165 @@ def campaign_page(campaign_id: str, fragment: int = 0, notice: str = "") -> HTML
     )
 
 
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+
+
+def campaign_images(campaign_dir: Path) -> list[str]:
+    """Image files sitting in the campaign folder, as relative names.
+
+    Only the campaign folder, and only the top level plus one `assets/` level:
+    the overlay editor offers these as choices, and every one of them becomes
+    an ffmpeg input, so the list is what the user deliberately put there rather
+    than a recursive sweep of the disk.
+    """
+    names: list[str] = []
+    for base in (campaign_dir, campaign_dir / "assets"):
+        if not base.is_dir():
+            continue
+        for path in sorted(base.iterdir()):
+            if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES:
+                names.append(path.relative_to(campaign_dir).as_posix())
+    return names
+
+
+def _overlay_editor_html(
+    campaign_id: str, clip_id: str, clip, images: list[str]
+) -> str:
+    """Drag-and-drop overlay editor, laid over a still of the clip.
+
+    The stage is the VIDEO ELEMENT ITSELF, so what you drag over is the frame
+    you are actually shipping. Boxes are positioned in percentages, which is
+    the same normalised geometry `ImageOverlay` stores and the renderer
+    multiplies back up -- the browser never learns the output resolution and
+    never needs to.
+
+    Each box shows the real image, scaled to its box width with `height: auto`,
+    so what you see on screen is what `scale=W:-2` will do. If the preview and
+    the render disagreed about aspect, the editor would be actively
+    misleading, which is worse than not having one.
+    """
+    if not images:
+        return (
+            '<section class="card overlay-editor"><h2>Logo / image overlay</h2>'
+            '<p class="empty">No images in this campaign folder yet.</p>'
+            '<p class="hint">Put a PNG or JPG in the campaign folder (or an '
+            '<code>assets/</code> subfolder inside it) and reload. This tool '
+            "never fetches images &mdash; a logo has to be one you already "
+            "have.</p></section>"
+        )
+
+    existing = [o for o in (clip.edit or {}).get("overlays", []) or []]
+    options = "".join(
+        f'<option value="{esc(name)}">{esc(name)}</option>' for name in images
+    )
+    boxes = "".join(
+        '<div class="ov-box" '
+        f'data-image="{esc(o.get("image", ""))}" '
+        f'data-x="{o.get("x", 0.04)}" data-y="{o.get("y", 0.04)}" '
+        f'data-width="{o.get("width", 0.22)}" data-opacity="{o.get("opacity", 1)}">'
+        f'<img src="/ui/campaigns/{esc(campaign_id)}/asset?name='
+        f'{urllib.parse.quote(o.get("image", ""))}" alt="">'
+        '<span class="ov-handle" data-resize="1"></span>'
+        '<button type="button" class="ov-remove" title="Remove">&times;</button>'
+        "</div>"
+        for o in existing
+    )
+
+    return (
+        '<section class="card overlay-editor" id="overlay-editor" '
+        f'data-campaign-id="{esc(campaign_id)}" data-clip-id="{esc(clip_id)}">'
+        "<h2>Logo / image overlay</h2>"
+        '<p class="hint">Drag to move, drag the corner to resize. The image '
+        "keeps its own proportions &mdash; you set the width and the height "
+        "follows, so a logo cannot be stretched. Saving re-renders the clip "
+        "from the original footage and re-runs the compliance check, exactly "
+        "like a chat edit.</p>"
+        '<div class="ov-stage" id="ov-stage">'
+        f"{boxes}"
+        "</div>"
+        '<div class="ov-controls">'
+        f'<select id="ov-image">{options}</select>'
+        '<button type="button" class="btn btn-small" id="ov-add">Add to frame</button>'
+        '<label class="ov-opacity">Opacity '
+        '<input type="range" id="ov-opacity" min="10" max="100" value="100"></label>'
+        '<button type="button" class="btn" id="ov-save">Save &amp; re-render</button>'
+        "</div>"
+        '<p class="hint" id="ov-status"></p>'
+        '<p class="hint">The tool knows what it drew, not that it is the right '
+        "mark or that it is legible at phone size. A brief that REQUIRES a logo "
+        "stays a MANUAL check &mdash; look at the preview.</p>"
+        "</section>"
+    )
+
+
+@router.get("/ui/campaigns/{campaign_id}/asset", include_in_schema=False)
+def campaign_asset(campaign_id: str, name: str) -> Response:
+    """Serve an image out of the campaign folder for the overlay editor.
+
+    `name` comes from a query string, so it is treated as hostile: resolved
+    against the campaign folder and then re-checked to be inside it. Same
+    reasoning as the delete route -- being wrong here means serving arbitrary
+    files off the user's disk to anything that can reach localhost.
+    """
+    try:
+        campaign_dir = resolve_campaign(campaign_id)
+    except llm_client.InvalidRequest as exc:
+        return error_page(422, "Invalid campaign id", str(exc))
+    except llm_client.CampaignNotFound as exc:
+        return error_page(404, "Campaign not found", str(exc))
+
+    root = campaign_dir.resolve()
+    path = (root / name).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return error_page(422, "Invalid asset", "That path is outside the campaign.")
+    if not path.is_file() or path.suffix.lower() not in _IMAGE_SUFFIXES:
+        return error_page(404, "No such image", f"{name!r} is not an image here.")
+    return FileResponse(path, media_type=_MEDIA_TYPES.get(path.suffix.lower(), "image/png"))
+
+
+@router.post("/ui/campaigns/{campaign_id}/clips/{clip_id}/overlays", include_in_schema=False)
+async def clip_overlays(campaign_id: str, clip_id: str, request: Request) -> Response:
+    """Save the overlay layout and re-render.
+
+    Goes through `CampaignSession.set_overlays`, the same `apply()` path every
+    chat edit uses, so this render is archived, re-checked by the Python
+    compliance guardrail and written into the README like any other. A
+    dashboard-only render path would be the single edit whose compliance
+    nobody verified.
+    """
+    try:
+        campaign_dir = resolve_campaign(campaign_id)
+    except llm_client.InvalidRequest as exc:
+        return JSONResponse({"error": str(exc)}, status_code=422)
+    except llm_client.CampaignNotFound as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    if not _CLIP_ID_RE.match(clip_id):
+        return JSONResponse({"error": f"{clip_id!r} is not a clip id."}, status_code=422)
+
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Expected a JSON body."}, status_code=422)
+    overlays = payload.get("overlays")
+    if not isinstance(overlays, list):
+        return JSONResponse({"error": "'overlays' must be a list."}, status_code=422)
+
+    try:
+        session = CampaignSession(campaign_dir)
+        result = session.set_overlays(clip_id=clip_id, overlays=overlays)
+    except (ToolError, BriefError, llm_client.ChatError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=422)
+
+    return JSONResponse({
+        "ok": result.ok,
+        "message": result.message,
+        "violations": result.violations,
+        "warnings": result.warnings,
+    }, status_code=200 if result.ok else 422)
+
+
 def _caption_panel_html(
     campaign_id: str,
     clip_id: str,
@@ -2890,6 +3049,9 @@ def _render_clip_page(
         ]
     )
 
+    overlay_editor = _overlay_editor_html(
+        campaign_id, clip_id, clip, campaign_images(campaign_dir))
+
     caption_draft, caption_spec = _clip_caption(campaign_dir, clip, use_model=use_model)
     caption_panel = (
         _caption_panel_html(campaign_id, clip_id, caption_draft, caption_spec)
@@ -2966,6 +3128,7 @@ def _render_clip_page(
         f"{render_clip_compliance(clip)}</section>"
         f'<section class="card preview" id="preview" data-clip-id="{esc(clip_id)}">'
         f"<h2>Preview</h2>{preview}</section>"
+        f"{overlay_editor}"
         f"{caption_panel}"
     )
 

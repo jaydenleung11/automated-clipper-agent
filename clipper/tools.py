@@ -35,7 +35,7 @@ from typing import Any, Callable, Optional, Sequence
 from .brief import parse_brief
 from .captions import PRESETS, CaptionStyle, style_for_profile
 from .clip_readme import write_clip_readme
-from .clip_state import AUDIO_BRIEF, AUDIO_SOURCE, ClipEdit, ClipStateStore
+from .clip_state import AUDIO_BRIEF, AUDIO_SOURCE, ClipEdit, ClipStateStore, ImageOverlay
 from .compliance import ComplianceReport, check_compliance
 from .errors import BriefError, ClipperError, MediaError
 from .media import MediaInfo, probe, require_ffmpeg
@@ -85,9 +85,12 @@ NOT_BUILT = {
         "a brief may REQUIRE untouched."
     ),
     "overlaying a logo or image": (
-        "not built. Burned text is available via update_captions, but image "
-        "and logo overlay is not. If the brief REQUIRES a logo, the user has "
-        "to add it in their own editor before posting."
+        "you cannot do this, but the tool can: there is an OVERLAY EDITOR on "
+        "the clip page where the user drags a logo into place and resizes it. "
+        "Chat has no tool for it because describing coordinates is a worse "
+        "interface than dragging. Point the user at the overlay editor on the "
+        "clip page rather than telling them it is impossible. The image has to "
+        "be in the campaign folder first -- this tool never fetches images."
     ),
     "zoom, pan, ken-burns or transitions": (
         "not built. set_framing chooses crop vs fit for the whole clip; there "
@@ -573,6 +576,7 @@ class CampaignSession:
                 reframe_mode=edit.reframe_mode,
                 burn_captions=edit.burn_captions,
                 caption_style=style,
+                overlays=edit.overlays,
                 on_progress=_render_pct if self.on_event else None,
             )
         except MediaError:
@@ -1059,6 +1063,68 @@ class CampaignSession:
             f"({'whole frame kept, letterboxed' if chosen == 'pad' else 'fills the frame, side edges lost'})."
         )
         return self.apply(edit, "set_framing", summary, warnings)
+
+    @_tool
+    def set_overlays(self, clip_id: str, overlays: list) -> ToolResult:
+        """Replace this clip's image overlays and re-render.
+
+        Not in `TOOL_SCHEMAS`: the chat model cannot place a logo by
+        describing coordinates any better than the user can drag one, so this
+        is driven by the overlay editor on the clip page instead. It is a
+        `CampaignSession` method rather than dashboard code so that placing a
+        logo goes through the SAME apply() path as every other edit -- render
+        from source, re-check compliance in Python, archive the previous
+        revision, rewrite the README. A separate render path in the web layer
+        would be the one edit whose compliance nobody checked.
+
+        Takes `ImageOverlay` objects or plain dicts; dicts are normalised on
+        the way in, because these arrive from a browser drag.
+        """
+        clip_id = _normalize_clip_id(clip_id)
+        edit = self.edit_for(clip_id)
+        warnings: list[str] = []
+
+        parsed: list[ImageOverlay] = []
+        for item in overlays or []:
+            overlay = (item if isinstance(item, ImageOverlay)
+                       else ImageOverlay.from_dict(item)).normalised()
+            if not overlay.image.strip():
+                continue
+            path = (self.campaign_dir / overlay.image).resolve()
+            try:
+                path.relative_to(self.campaign_dir.resolve())
+            except ValueError:
+                raise ToolError(
+                    f"Overlay image {overlay.image!r} is not inside the campaign "
+                    f"folder. Put the image in {self.campaign_dir.name} and try again."
+                ) from None
+            if not path.is_file():
+                raise ToolError(
+                    f"No image named {overlay.image!r} in the campaign folder. "
+                    f"Add the file yourself -- this tool does not fetch images."
+                )
+            parsed.append(overlay)
+
+        if not parsed and not edit.overlays:
+            raise ToolError(
+                "There are no overlays to set and none to remove, so nothing "
+                "would change. Add an image to the campaign folder first."
+            )
+
+        removed = len(edit.overlays) - len(parsed)
+        edit.overlays = parsed
+        if parsed:
+            warnings.append(
+                "An overlay is burned into the pixels. The tool knows what it "
+                "drew, not that it is the right mark or that it is legible at "
+                "phone size -- check the preview."
+            )
+        summary = (
+            f"Set {len(parsed)} image overlay(s) on {clip_id}"
+            + (f", removing {removed}" if removed > 0 else "")
+            + (f": {', '.join(o.image for o in parsed)}" if parsed else "")
+        )
+        return self.apply(edit, "set_overlays", summary, warnings)
 
     @_tool
     def adjust_pacing(self, clip_id: str, cut_frequency: Any) -> ToolResult:

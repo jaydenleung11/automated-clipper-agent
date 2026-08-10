@@ -944,10 +944,170 @@ function initCaptionCopy() {
   });
 }
 
+
+// ---- overlay editor -----------------------------------------------------
+//
+// Geometry is kept as FRACTIONS of the stage (0..1) in each box's dataset and
+// mirrored into CSS percentages. The stage stands in for the frame, so the
+// browser never learns the render resolution and never needs to: the same
+// fractions are what ImageOverlay stores and what the renderer multiplies back
+// up to 1080x1920.
+//
+// Height is never set. The <img> is width:100%/height:auto, so a box takes the
+// image's own aspect exactly as `scale=W:-2` will at render time. A preview
+// that disagreed with the render about proportions would be worse than none.
+function initOverlayEditor(root) {
+  const stage = root.querySelector("#ov-stage");
+  const status = root.querySelector("#ov-status");
+  const campaignId = root.getAttribute("data-campaign-id");
+  const clipId = root.getAttribute("data-clip-id");
+  if (!stage) return;
+
+  function say(text) { if (status) status.textContent = text; }
+
+  function place(box) {
+    box.style.left = (parseFloat(box.dataset.x) * 100) + "%";
+    box.style.top = (parseFloat(box.dataset.y) * 100) + "%";
+    box.style.width = (parseFloat(box.dataset.width) * 100) + "%";
+    box.style.opacity = box.dataset.opacity;
+  }
+  stage.querySelectorAll(".ov-box").forEach(place);
+
+  function selected() {
+    return stage.querySelector(".ov-box.selected");
+  }
+
+  root.querySelector("#ov-add").addEventListener("click", function () {
+    const name = root.querySelector("#ov-image").value;
+    if (!name) return;
+    const box = document.createElement("div");
+    box.className = "ov-box selected";
+    box.dataset.image = name;
+    box.dataset.x = "0.06";
+    box.dataset.y = "0.06";
+    box.dataset.width = "0.22";
+    box.dataset.opacity = String(root.querySelector("#ov-opacity").value / 100);
+    const img = document.createElement("img");
+    img.src = "/ui/campaigns/" + encodeURIComponent(campaignId)
+            + "/asset?name=" + encodeURIComponent(name);
+    img.alt = "";
+    const handle = document.createElement("span");
+    handle.className = "ov-handle";
+    handle.setAttribute("data-resize", "1");
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "ov-remove";
+    remove.textContent = "\u00d7";
+    box.appendChild(img);
+    box.appendChild(handle);
+    box.appendChild(remove);
+    stage.querySelectorAll(".ov-box").forEach(function (b) { b.classList.remove("selected"); });
+    stage.appendChild(box);
+    place(box);
+    say("Added. Drag it into place, then save.");
+  });
+
+  root.querySelector("#ov-opacity").addEventListener("input", function (event) {
+    const box = selected();
+    if (!box) { say("Select an overlay first, then set its opacity."); return; }
+    box.dataset.opacity = String(event.target.value / 100);
+    box.style.opacity = box.dataset.opacity;
+  });
+
+  stage.addEventListener("click", function (event) {
+    const remove = event.target.closest(".ov-remove");
+    if (remove) {
+      remove.closest(".ov-box").remove();
+      say("Removed. Save to apply.");
+      return;
+    }
+    const box = event.target.closest(".ov-box");
+    if (!box) return;
+    stage.querySelectorAll(".ov-box").forEach(function (b) { b.classList.remove("selected"); });
+    box.classList.add("selected");
+  });
+
+  // One pointer handler for move AND resize. Pointer events rather than mouse
+  // so a touch drag works, and setPointerCapture so releasing outside the
+  // stage ends the drag instead of leaving a box glued to the cursor.
+  let drag = null;
+
+  stage.addEventListener("pointerdown", function (event) {
+    const box = event.target.closest(".ov-box");
+    if (!box) return;
+    const rect = stage.getBoundingClientRect();
+    drag = {
+      box: box,
+      mode: event.target.hasAttribute("data-resize") ? "resize" : "move",
+      rect: rect,
+      // Offset from the box's own origin, so a drag does not snap the box's
+      // corner to the cursor on the first move.
+      offsetX: (event.clientX - rect.left) / rect.width - parseFloat(box.dataset.x),
+      offsetY: (event.clientY - rect.top) / rect.height - parseFloat(box.dataset.y)
+    };
+    box.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+
+  stage.addEventListener("pointermove", function (event) {
+    if (!drag) return;
+    const rect = drag.rect;
+    const fx = (event.clientX - rect.left) / rect.width;
+    const fy = (event.clientY - rect.top) / rect.height;
+    if (drag.mode === "resize") {
+      const left = parseFloat(drag.box.dataset.x);
+      drag.box.dataset.width = String(Math.max(0.03, Math.min(1 - left, fx - left)));
+    } else {
+      const clamp = function (v) { return Math.max(0, Math.min(1, v)); };
+      drag.box.dataset.x = String(clamp(fx - drag.offsetX));
+      drag.box.dataset.y = String(clamp(fy - drag.offsetY));
+    }
+    place(drag.box);
+  });
+
+  stage.addEventListener("pointerup", function () { drag = null; });
+  stage.addEventListener("pointercancel", function () { drag = null; });
+
+  root.querySelector("#ov-save").addEventListener("click", function () {
+    const overlays = Array.prototype.slice.call(stage.querySelectorAll(".ov-box"))
+      .map(function (box) {
+        return {
+          image: box.dataset.image,
+          x: parseFloat(box.dataset.x),
+          y: parseFloat(box.dataset.y),
+          width: parseFloat(box.dataset.width),
+          opacity: parseFloat(box.dataset.opacity)
+        };
+      });
+    say("Re-rendering from the original footage. This takes a moment.");
+    fetch("/ui/campaigns/" + encodeURIComponent(campaignId) + "/clips/"
+          + encodeURIComponent(clipId) + "/overlays", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ overlays: overlays })
+    }).then(function (response) {
+      return response.json().then(function (body) {
+        return { ok: response.ok, body: body };
+      });
+    }).then(function (result) {
+      if (!result.ok) {
+        say("Could not save: " + (result.body.error || "unknown error"));
+        return;
+      }
+      // Reload rather than patch: the render changed the clip file, its
+      // compliance verdict, its revision and its README. Showing a stale
+      // verdict beside a clip that was just re-encoded is the exact failure
+      // the pinned compliance panel exists to prevent.
+      window.location.reload();
+    }).catch(function (err) { say("Could not save: " + err); });
+  });
+}
+
 document.addEventListener("DOMContentLoaded", function () {
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initChat);
   document.querySelectorAll(".tabs[data-tabs]").forEach(initTabs);
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initShell);
   document.querySelectorAll(".sidebar[data-campaign-id]").forEach(initAddMenu);
   initCaptionCopy();
+  document.querySelectorAll("#overlay-editor").forEach(initOverlayEditor);
 });

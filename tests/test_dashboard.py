@@ -496,9 +496,13 @@ def js_call_first_args(js, callee):
 
 LOCAL_PREFIXES = ("/ui/", "/chat/")
 fetch_args = js_call_first_args(STATIC_JS, "fetch")
-expect(len(fetch_args) == 3,
-       f"every fetch in app.js is accounted for: the chat turn, the clip "
-       f"re-check and the workspace fragment ({len(fetch_args)} found)")
+# An exact COUNT, not just a prefix scan, and deliberately so: the prefix
+# checks below prove each target is local, but only a count forces a human to
+# look when a new way out of the machine appears at all.
+expect(len(fetch_args) == 4,
+       f"every fetch in app.js is accounted for: the clip re-check, the chat "
+       f"turn, the workspace fragment and the overlay save "
+       f"({len(fetch_args)} found)")
 for arg in fetch_args:
     literal = re.match(r"""^["'`]([^"'`]*)""", arg)
     expect(literal is not None,

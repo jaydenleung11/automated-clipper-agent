@@ -73,6 +73,21 @@ All Python lives in the `clipper/` package, not at top level. When project docs 
   docstring is the authoritative statement of what may and may not be fetched.
   `classify_url` is pure and offline, so it is cheap to call on every redirect
   hop as well as on user input
+- `clipper/render.py` also carries **image/logo overlays**. Geometry is
+  NORMALISED (0..1 of the output frame), never pixels: the browser editor
+  drags over a stage of arbitrary size and the render targets 1080x1920, so
+  fractions are the only representation both ends can honour. **Height is
+  derived, never stored** (`scale=W:-2`) — a stretched logo is a defaced
+  trademark and the likeliest way this feature gets a submission rejected.
+  Overlay ffmpeg input indices are COMPUTED, not assumed: a brief-mandated
+  audio track takes input 1, so hardcoding "overlays start at 1" composites
+  the audio input's nonexistent video stream. Placement goes through
+  `CampaignSession.set_overlays` → the same `apply()` path as every chat edit,
+  so an overlay render is archived, re-checked by the Python guardrail and
+  written into the README like any other — a dashboard-only render path would
+  be the one edit whose compliance nobody verified. An overlay is **never
+  evidence** a brief's logo requirement is met: we know what we drew, not that
+  it is the right mark or legible, so that stays MANUAL
 - `clipper/post_caption.py` — the caption you paste when you post. This is
   where the REQUIRED elements that are NOT in the video file live (hashtags,
   mentions, FTC disclosure), which is why `compliance.py` can only mark them

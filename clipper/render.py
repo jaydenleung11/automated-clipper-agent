@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+from .clip_state import ImageOverlay
 from .captions import (
     CaptionStyle,
     build_ass,
@@ -97,6 +98,114 @@ def build_video_filter(
     return chain
 
 
+def build_overlay_complex(
+    base_chain: str,
+    overlays: Sequence["ImageOverlay"],
+    width: int,
+    height: int,
+    *,
+    first_input: int = 1,
+) -> str:
+    """A `-filter_complex` graph that paints images over the reframed video.
+
+    Returns a graph whose final output is labelled `[vout]`. `first_input` is
+    the ffmpeg input index of the FIRST overlay image, because the caller
+    controls input order and a wrong index silently overlays the wrong stream
+    -- or the audio.
+
+    Three things here are deliberate:
+
+    * `scale=W:-1` derives the height from the image's own aspect ratio. The
+      user sets a width and nothing else, so a logo cannot be stretched. `-1`
+      can land on an odd number, which some encoders reject, so it is `-2`
+      (nearest even) rather than `-1`.
+    * `format=rgba` before `colorchannelmixer` because opacity on an image
+      with no alpha channel is otherwise a no-op that fails silently.
+    * geometry is computed from `width`/`height` HERE, in Python, rather than
+      with ffmpeg's `W`/`w` expressions. The fractions are relative to the
+      OUTPUT frame, and inside the graph `W` is whatever the previous filter
+      produced -- close enough to look right in testing and wrong the moment
+      a pad-mode letterbox changes it.
+    """
+    parts = [f"[0:v]{base_chain}[base]"]
+    current = "base"
+
+    for index, raw in enumerate(overlays):
+        overlay = raw.normalised()
+        target_w = max(2, int(round(overlay.width * width)))
+        x_px = int(round(overlay.x * width))
+        y_px = int(round(overlay.y * height))
+        source = f"{first_input + index}:v"
+        label = f"ov{index}"
+
+        scaled = f"[{source}]scale={target_w}:-2,format=rgba"
+        if overlay.opacity < 1.0:
+            scaled += f",colorchannelmixer=aa={overlay.opacity:.3f}"
+        parts.append(f"{scaled}[{label}]")
+
+        # eof_action=repeat holds a still image for the whole clip instead of
+        # letting it vanish after its single frame. It is ffmpeg's default,
+        # but stated explicitly: this is the difference between a logo that is
+        # there and one that flashes for 1/30th of a second.
+        expr = f"overlay={x_px}:{y_px}:eof_action=repeat"
+        window = _overlay_enable(overlay)
+        if window:
+            expr += f":enable='{window}'"
+        nxt = f"base{index + 1}"
+        parts.append(f"[{current}][{label}]{expr}[{nxt}]")
+        current = nxt
+
+    parts.append(f"[{current}]null[vout]")
+    return ";".join(parts)
+
+
+def _resolve_overlay_image(
+    overlay: "ImageOverlay", brief: Brief, warnings: list[str]
+) -> Optional[Path]:
+    """Resolve an overlay's filename against the campaign folder.
+
+    Same rule as `brief._resolve_sources`: it must live INSIDE the campaign
+    folder. The name reaches here from a JSON file the user can hand-edit, so
+    `../../` and absolute paths are refused rather than trusted -- otherwise
+    the render command is an arbitrary-file-read primitive pointed at whatever
+    the string says.
+
+    A missing image WARNS and is skipped rather than failing the render: the
+    rest of the clip is still worth having, and a render that dies because a
+    logo was renamed is a worse outcome than one that arrives without it and
+    says so.
+    """
+    name = (overlay.image or "").strip()
+    if not name:
+        return None
+    root = brief.campaign_dir.resolve()
+    path = (root / name).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        warnings.append(
+            f"overlay image {name!r} resolves outside the campaign folder and "
+            f"was skipped"
+        )
+        return None
+    if not path.is_file():
+        warnings.append(f"overlay image {name!r} is not in the campaign folder; skipped")
+        return None
+    return path
+
+
+def _overlay_enable(overlay: "ImageOverlay") -> str:
+    """The `enable=` expression for a timed overlay, or '' for always-on."""
+    start, end = overlay.start_s, overlay.end_s
+    if start is None and end is None:
+        return ""
+    if start is not None and end is not None:
+        return f"between(t,{start:.3f},{end:.3f})"
+    if start is not None:
+        return f"gte(t,{start:.3f})"
+    return f"lte(t,{end:.3f})"
+
+
 # --------------------------------------------------------------------------
 # Render
 # --------------------------------------------------------------------------
@@ -113,6 +222,10 @@ class RenderResult:
     required_text_burned: bool = False
     audio_source: str = "source"
     reframe_mode: str = "crop"
+    # Filenames of the images actually burned in. NOT proof the brief's logo
+    # requirement is met -- we know what we drew, not that it is the right
+    # mark or that it is legible. Same limit as `required_text_burned`.
+    overlays_burned: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -130,6 +243,7 @@ def render_clip(
     reframe_mode: str = "crop",
     burn_captions: Optional[bool] = None,
     caption_style: Optional[CaptionStyle] = None,
+    overlays: Optional[Sequence[ImageOverlay]] = None,
     on_progress: Optional[Callable[[int], None]] = None,
 ) -> RenderResult:
     """Render one candidate into a brief-compliant clip.
@@ -191,6 +305,7 @@ def render_clip(
             "-i", str(candidate.source),
         ]
         audio_source = "source"
+        next_input = 1
 
         if req.audio_file is not None:
             # The brief mandates an exact track: replace the source audio
@@ -198,13 +313,42 @@ def render_clip(
             # required track.
             cmd += ["-i", str(req.audio_file)]
             audio_source = req.audio_file.name
+            audio_input = next_input
+            next_input += 1
 
-        cmd += ["-t", f"{duration:.3f}", "-filter:v", vf]
+        # Overlay images are inputs too, and their indices depend on whether a
+        # required audio track claimed index 1 first. Computed rather than
+        # assumed: hardcoding "overlays start at 1" silently overlays the
+        # audio input's (nonexistent) video stream the moment a brief mandates
+        # a track, and the failure reads as an unrelated ffmpeg error.
+        placed_overlays: list[ImageOverlay] = []
+        overlay_first_input = next_input
+        for overlay in overlays or []:
+            path = _resolve_overlay_image(overlay, brief, warnings)
+            if path is None:
+                continue
+            cmd += ["-i", str(path)]
+            placed_overlays.append(overlay)
+            next_input += 1
+
+        cmd += ["-t", f"{duration:.3f}"]
+
+        if placed_overlays:
+            cmd += [
+                "-filter_complex",
+                build_overlay_complex(
+                    vf, placed_overlays, width, height,
+                    first_input=overlay_first_input,
+                ),
+                "-map", "[vout]",
+            ]
+        else:
+            cmd += ["-filter:v", vf, "-map", "0:v:0"]
 
         if req.audio_file is not None:
-            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+            cmd += ["-map", f"{audio_input}:a:0", "-shortest"]
         else:
-            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+            cmd += ["-map", "0:a:0?"]
 
         cmd += [
             "-c:v", "libx264", "-preset", _PRESET, "-crf", str(_CRF),
@@ -241,6 +385,7 @@ def render_clip(
         required_text_burned=required_burned,
         audio_source=audio_source,
         reframe_mode=reframe_mode,
+        overlays_burned=[o.image for o in placed_overlays],
         warnings=warnings,
     )
 

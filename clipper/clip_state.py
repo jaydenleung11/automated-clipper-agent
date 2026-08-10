@@ -57,6 +57,83 @@ class EditRecord:
         )
 
 
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+@dataclass
+class ImageOverlay:
+    """One image burned into the frame -- a logo, a badge, an end card.
+
+    GEOMETRY IS NORMALISED (0..1 of the output frame), never pixels. The
+    editor places the box over an HTML video element whose on-screen size is
+    whatever the browser felt like, and the render targets 1080x1920; pixels
+    would mean those two disagree the moment the panel is resized or the brief
+    changes aspect ratio. Fractions are the only representation both ends can
+    honour.
+
+    HEIGHT IS DERIVED, not stored. A logo stretched to a box of the wrong
+    aspect is a defaced trademark, and it is the single most likely way this
+    feature produces something a campaign rejects -- so the width is the only
+    size the user sets and the image's own ratio fixes the rest. `-1` in the
+    scale filter is what actually enforces it at render time.
+
+    `start_s` / `end_s` are offsets from the START OF THE CLIP, not the source
+    timeline, because that is what the user is looking at when they place it.
+    """
+
+    image: str                      # filename inside the campaign folder
+    x: float = 0.04                 # left edge, fraction of frame width
+    y: float = 0.04                 # top edge, fraction of frame height
+    width: float = 0.22             # fraction of frame width
+    opacity: float = 1.0
+    start_s: Optional[float] = None
+    end_s: Optional[float] = None
+
+    def normalised(self) -> "ImageOverlay":
+        """Clamp into frame. Placement is user input and arrives from a
+        browser drag, so it is not trusted to be in range."""
+        width = max(0.01, min(1.0, float(self.width)))
+        return replace(
+            self,
+            x=_clamp01(self.x),
+            y=_clamp01(self.y),
+            width=width,
+            opacity=_clamp01(self.opacity),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "image": self.image,
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
+            "width": round(self.width, 4),
+            "opacity": round(self.opacity, 3),
+            "start_s": None if self.start_s is None else round(self.start_s, 3),
+            "end_s": None if self.end_s is None else round(self.end_s, 3),
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "ImageOverlay":
+        def num(key, default):
+            try:
+                return float(d.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        start = d.get("start_s")
+        end = d.get("end_s")
+        return ImageOverlay(
+            image=str(d.get("image", "")),
+            x=num("x", 0.04),
+            y=num("y", 0.04),
+            width=num("width", 0.22),
+            opacity=num("opacity", 1.0),
+            start_s=None if start is None else float(start),
+            end_s=None if end is None else float(end),
+        ).normalised()
+
+
 @dataclass
 class ClipEdit:
     """The full, re-renderable description of one clip's current version."""
@@ -76,6 +153,8 @@ class ClipEdit:
     # Shifts every speech cue by this many seconds (+ = later).
     caption_offset_s: float = 0.0
     audio_track: str = AUDIO_BRIEF
+    # Images burned into the frame, painted in list order (last on top).
+    overlays: list[ImageOverlay] = field(default_factory=list)
     revision: int = 0
     history: list[EditRecord] = field(default_factory=list)
 
@@ -109,6 +188,7 @@ class ClipEdit:
             "caption_text": self.caption_text,
             "caption_offset_s": round(self.caption_offset_s, 3),
             "audio_track": self.audio_track,
+            "overlays": [o.to_dict() for o in self.overlays],
             "revision": self.revision,
             "history": [h.to_dict() for h in self.history],
             "last_required_text_burned": self.last_required_text_burned,
@@ -129,6 +209,7 @@ class ClipEdit:
             caption_text=d.get("caption_text"),
             caption_offset_s=float(d.get("caption_offset_s", 0.0)),
             audio_track=d.get("audio_track", AUDIO_BRIEF),
+            overlays=[ImageOverlay.from_dict(o) for o in d.get("overlays", [])],
             revision=int(d.get("revision", 0)),
             history=[EditRecord.from_dict(h) for h in d.get("history", [])],
             last_required_text_burned=d.get("last_required_text_burned"),
